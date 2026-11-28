@@ -2328,3 +2328,144 @@ def test_cka_reaches_the_summary_as_its_own_chain():
     assert chain["across"]["mean"] == pytest.approx(0.5)
     assert chain["within"]["case1-main-x16-topk"]["position"] == pytest.approx(
         (0.5 - 0.1) / (0.8 - 0.1))
+
+
+# ----------------------------------------------------------------------
+# where the figures go
+# ----------------------------------------------------------------------
+
+def compare_script():
+    """``scripts/compare.py``, loaded as a module."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "compare.py"
+    spec = importlib.util.spec_from_file_location("compare_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def summary_for_figures(firing: bool = True) -> tuple[dict, list[dict]]:
+    """A summary with every chain the figures read, built the way the script
+    builds it, from records of two objectives with two seeds each."""
+    from stitch.compare import histogram, summarise
+
+    def spread(centre):
+        return histogram(torch.linspace(centre - 0.2, centre + 0.2, 200))
+
+    families = ["", "encoder_", "assigned_", "encoder_assigned_", "soft_",
+                "encoder_soft_"]
+    if firing:
+        families += ["firing_", "firing_assigned_", "firing_soft_"]
+    names = {"c1": ["case1-main-x16-topk-s0-a", "case1-main-x16-topk-s1-b"],
+             "c2": ["case2-main-x16-topk-s0-c", "case2-main-x16-topk-s1-d"]}
+    pairs = [(names["c1"][0], names["c1"][1], 0.7), (names["c2"][0], names["c2"][1], 0.6)]
+    pairs += [(a, b, 0.4) for a in names["c1"] for b in names["c2"]]
+
+    records = []
+    for a, b, centre in pairs:
+        record = {"a": a, "b": b}
+        for family in families:
+            record[f"{family}mean"] = centre
+            record[f"{family}histogram"] = spread(centre)
+        if firing:
+            record["firing_along_weights"] = centre - 0.1
+            record["firing_along_weights_histogram"] = spread(centre - 0.1)
+            record["firing_cka"] = centre + 0.2
+            record["firing_null_cka"] = 0.0
+        records.append(record)
+
+    floor = {"mean": 0.1, "histogram": spread(0.1)}
+    summary = summarise(records, floor)
+    for name, key in [("encoder", "encoder_"), ("assigned", "assigned_"),
+                      ("encoder_assigned", "encoder_assigned_"), ("soft", "soft_"),
+                      ("encoder_soft", "encoder_soft_")]:
+        summary[name] = summarise(records, floor, key=f"{key}mean",
+                                  shape_key=f"{key}histogram")
+    if firing:
+        for name, key in [("firing", "firing_"), ("firing_assigned", "firing_assigned_"),
+                          ("firing_soft", "firing_soft_")]:
+            summary[name] = summarise(records, floor, key=f"{key}mean",
+                                      shape_key=f"{key}histogram")
+        summary["firing_along_weights"] = summarise(
+            records, None, key="firing_along_weights",
+            shape_key="firing_along_weights_histogram")
+        summary["firing_cka"] = summarise(records, {"mean": 0.0}, key="firing_cka",
+                                          shape_key="firing_cka_histogram")
+    return summary, records
+
+
+def drawn(directory: Path) -> set[str]:
+    return {str(path.relative_to(directory)) for path in directory.rglob("*.png")}
+
+
+CHAIN = {"summary.png", "distributions.png", "position.png", "shares.png"}
+
+
+def test_the_figures_are_organised_by_way_of_comparing_and_reading(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, "block 12")
+
+    expected = set()
+    for mechanism in ("best_match", "one_to_one", "soft_matching"):
+        for reading in ("encoder", "firing"):
+            expected |= {f"{mechanism}/{reading}/{name}" for name in CHAIN}
+    expected |= {"one_to_one/firing_along_encoder_pairing/distributions.png",
+                 "linear_cka/firing/position.png", "linear_cka/firing/pairs.png"}
+    assert drawn(tmp_path) == expected
+
+
+def test_the_decoder_is_drawn_only_when_asked_for(tmp_path):
+    """Between the two objectives only the encoder means anything, so the
+    decoder appears only under --reading decoder, in place of the encoder."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path / "encoder", summary, records, [], "encoder", True, 0.9, None)
+    script._figures(tmp_path / "decoder", summary, records, [], "decoder", True, 0.9, None)
+    assert not any("decoder" in name for name in drawn(tmp_path / "encoder"))
+    assert not any(name.split("/")[1] == "encoder" for name in drawn(tmp_path / "decoder"))
+    assert {f"best_match/decoder/{name}" for name in CHAIN} <= drawn(tmp_path / "decoder")
+
+
+def test_each_weight_folder_draws_its_own_chain(tmp_path):
+    """Best match, one-to-one and soft matching each draw from their own
+    numbers: the reading picks the chain, the folder names it."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, _ = summary_for_figures()
+    assert script._weights(summary, "encoder", "best") is summary["encoder"]
+    assert script._weights(summary, "encoder", "assigned") is summary["encoder_assigned"]
+    assert script._weights(summary, "encoder", "soft") is summary["encoder_soft"]
+    assert script._weights(summary, "decoder", "best") is summary
+    assert script._weights(summary, "decoder", "assigned") is summary["assigned"]
+    assert script._weights(summary, "decoder", "soft") is summary["soft"]
+
+
+def test_without_the_firing_there_are_no_firing_folders(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures(firing=False)
+    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, None)
+    names = drawn(tmp_path)
+    assert names and not any("firing" in name or "linear_cka" in name for name in names)
+
+
+def test_without_a_pairing_there_is_no_one_to_one_folder(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path, summary, records, [], "encoder", False, 0.9, None)
+    assert not any(name.startswith("one_to_one/") for name in drawn(tmp_path))
+    assert {f"best_match/encoder/{name}" for name in CHAIN} <= drawn(tmp_path)
+
+
+def test_a_chain_with_no_floor_draws_only_its_distributions(tmp_path):
+    """The reading along the encoder pairing has no floor of its own, so the
+    figures that place across between a floor and a ceiling are left out."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, _ = summary_for_figures()
+    script._draw_chain(tmp_path, summary["firing_along_weights"], None, 0.9, None)
+    assert drawn(tmp_path) == {"distributions.png"}
