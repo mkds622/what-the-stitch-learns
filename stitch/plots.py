@@ -1387,6 +1387,75 @@ def plot_position(summary: dict, path: Path, title: str | None = None) -> Path:
     return _figure_out(figure, path)
 
 
+def plot_pair_values(values: dict[str, list[float]], path: Path,
+                     floor: float | None = None, label: str = "CKA",
+                     title: str | None = None) -> Path:
+    """Every pair's value of one number, a dot per pair, by kind.
+
+    The position figure places the means; this shows what each mean is made
+    of. Each objective's seed repeats, then the comparison, with a bar at each
+    kind's mean and the floor as a line across, so the spread within a kind can
+    be read against the distance between kinds.
+
+    Args:
+        values: from ``stitch.compare.pair_values``, one list per kind.
+        path: where the image goes.
+        floor: the floor's mean, drawn as a line, or None.
+        label: what the number is, for the axis.
+        title: a heading, usually which depth this is.
+
+    Returns:
+        The path written.
+
+    Raises:
+        ValueError: if there is not a single value to draw.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    order = _panels(values)
+    if not order:
+        raise ValueError("nothing to plot: no pair carries a value")
+    colours = _colours(order)
+
+    figure, axis = plt.subplots(figsize=(1.9 * len(order) + 2.6, 4.2))
+    for place, kind in enumerate(order):
+        drawn = values[kind]
+        # Spread sideways by position in the list, not at random, so the same
+        # comparison always draws the same figure.
+        offsets = ([0.0] if len(drawn) == 1 else
+                   [-0.16 + 0.32 * index / (len(drawn) - 1)
+                    for index in range(len(drawn))])
+        axis.scatter([place + offset for offset in offsets], drawn, s=46,
+                     color=colours[kind], alpha=0.85, zorder=3)
+        mean = sum(drawn) / len(drawn)
+        axis.plot([place - 0.26, place + 0.26], [mean, mean],
+                  color=colours[kind], linewidth=2.5, zorder=2)
+        axis.annotate(f"{mean:.3f}", (place + 0.3, mean), va="center",
+                      fontsize=9, color="#3c4043")
+
+    if floor is not None:
+        axis.axhline(floor, color=_COMPARISON_COLOURS["random"], linewidth=1.5,
+                     linestyle="--", zorder=1)
+        axis.annotate(f"floor, shuffled tokens: {floor:.3f}",
+                      (len(order) - 0.5, floor), xytext=(0, 4),
+                      textcoords="offset points", ha="right", va="bottom",
+                      fontsize=9, color="#5f6368")
+
+    axis.set_xticks(range(len(order)))
+    axis.set_xticklabels([_short_label(kind).replace("two runs of ", "two runs of\n")
+                          for kind in order], fontsize=10)
+    axis.set_xlim(-0.6, len(order) - 0.4)
+    axis.set_ylabel(f"{label}, one dot per pair of runs")
+    axis.grid(alpha=0.2, axis="y")
+    for side in ("right", "top"):
+        axis.spines[side].set_visible(False)
+    if title:
+        axis.set_title(title, fontsize=12)
+    return _figure_out(figure, path)
+
+
 def plot_frequency_bands(bands: dict[str, list[float]], path: Path,
                          title: str | None = None) -> Path:
     """The gap between the two readings, split by how often a feature fires.

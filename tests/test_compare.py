@@ -2111,3 +2111,220 @@ def test_a_coder_soft_matches_its_own_copy_perfectly_on_firing(tmp_path):
                             tokens=640, null=False, soft=True)
     assert record["firing_soft_mean"] == pytest.approx(
         record["firing_assigned_mean"], abs=1e-6)
+
+
+# ----------------------------------------------------------------------
+# linear CKA
+# ----------------------------------------------------------------------
+
+def song_reference(x, y):
+    """Song et al.'s unbiased HSIC, written out from the paper in double
+    precision, independent of the library."""
+    x, y = x.to(torch.float64), y.to(torch.float64)
+    m = x.shape[0]
+    k, l = x @ x.T, y @ y.T
+    k.fill_diagonal_(0)
+    l.fill_diagonal_(0)
+    one = torch.ones(m, dtype=torch.float64)
+    return float((torch.trace(k @ l)
+                  + (one @ k @ one) * (one @ l @ one) / ((m - 1) * (m - 2))
+                  - 2 / (m - 2) * (one @ k @ l @ one)) / (m * (m - 3)))
+
+
+def sparse_codes(tokens, features, active, seed, shared=None, noise=0.7):
+    """Codes shaped like a TopK coder's: a few non-negative features per token.
+    Given ``shared``, a second dictionary's codes that partly track the first."""
+    generator = torch.Generator().manual_seed(seed)
+    pre = torch.randn(tokens, features, generator=generator, dtype=torch.float64)
+    if shared is not None:
+        pre = shared + noise * pre
+    values, chosen = pre.topk(active, dim=1)
+    codes = torch.zeros(tokens, features, dtype=torch.float64)
+    codes.scatter_(1, chosen, values.clamp_min(0) * 3)
+    return codes, pre
+
+
+class Permuted(torch.nn.Module):
+    """Another coder's codes with the features in a different order."""
+
+    def __init__(self, inner, order):
+        super().__init__()
+        self.inner, self.order = inner, order
+        self.d_latent, self.d_in = inner.d_latent, inner.d_in
+
+    def encode(self, x):
+        return self.inner.encode(x)[:, self.order]
+
+
+class Silent(torch.nn.Module):
+    """A coder that never fires."""
+
+    def __init__(self, features=16, width=8):
+        super().__init__()
+        self.d_latent, self.d_in = features, width
+
+    def encode(self, x):
+        return torch.zeros(x.shape[0], self.d_latent)
+
+
+def test_song_hsic_is_song_s_formula_exactly():
+    """Small integer codes keep every single-precision product exact, so the
+    library's estimate must equal the formula written out from the paper."""
+    from stitch.compare import song_hsic
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(0, 4, (40, 12), generator=generator).to(torch.float64)
+    y = torch.randint(0, 4, (40, 9), generator=generator).to(torch.float64)
+    assert float(song_hsic(x, y)) == pytest.approx(song_reference(x, y), rel=1e-12)
+    assert float(song_hsic(x, x)) == pytest.approx(song_reference(x, x), rel=1e-12)
+
+
+def test_song_hsic_keeps_double_precision_on_sparse_codes():
+    """Products in single precision, sums in double: the estimate agrees with
+    one computed wholly in double to far beyond any difference that matters."""
+    from stitch.compare import song_hsic
+    a, shared = sparse_codes(512, 256, 4, seed=0)
+    b, _ = sparse_codes(512, 256, 4, seed=1, shared=shared)
+    assert float(song_hsic(a, b)) == pytest.approx(song_reference(a, b), rel=1e-6)
+
+
+def test_song_cka_does_not_depend_on_the_number_of_tokens():
+    """Unbiased in the tokens: the same two dictionaries give the same CKA
+    from few tokens or many, where the plain estimate drifts."""
+    from stitch.compare import song_hsic
+    values = []
+    for tokens in (256, 2048):
+        a, shared = sparse_codes(tokens, 256, 4, seed=0)
+        b, _ = sparse_codes(tokens, 256, 4, seed=1, shared=shared)
+        values.append(float(song_hsic(a, b)
+                            / (song_hsic(a, a) * song_hsic(b, b)).sqrt()))
+    assert values[0] == pytest.approx(values[1], abs=0.02)
+
+
+def test_a_coder_has_cka_one_with_itself():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, cka=True)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_cka_does_not_depend_on_the_order_of_the_features():
+    """Nothing fixes the order of a dictionary, and CKA pairs nothing, so
+    reordering one side's features leaves it where it was."""
+    from stitch.compare import firing_correlation
+    order = torch.randperm(16, generator=torch.Generator().manual_seed(0))
+    plain = firing_correlation(Fires(), Fires(rule=3), activation_stream(),
+                               "A@add_12", tokens=640, cka=True)["cka"]
+    reordered = firing_correlation(Fires(), Permuted(Fires(rule=3), order),
+                                   activation_stream(), "A@add_12", tokens=640,
+                                   cka=True)["cka"]
+    assert reordered == pytest.approx(plain, abs=1e-9)
+    itself = firing_correlation(Fires(), Permuted(Fires(), order),
+                                activation_stream(), "A@add_12", tokens=640,
+                                cka=True)["cka"]
+    assert itself == pytest.approx(1.0, abs=1e-9)
+
+
+def test_cka_is_the_library_estimate_summed_over_pieces():
+    """The library's streaming CKA: one estimate per piece, summed, then the
+    ratio. Rebuilt here from the same codes cut the same way."""
+    from stitch.compare import firing_correlation, song_hsic
+    a, b = Fires(), Fires(rule=5)
+    out = firing_correlation(a, b, activation_stream(batches=4, size=64),
+                             "A@add_12", tokens=None, cka=True, cka_chunk=24)
+    sums = torch.zeros(3, dtype=torch.float64)
+    for batch in activation_stream(batches=4, size=64):
+        codes_a, codes_b = a.encode(batch["A@add_12"]), b.encode(batch["A@add_12"])
+        for start in range(0, 64, 24):
+            piece_a, piece_b = codes_a[start:start + 24], codes_b[start:start + 24]
+            sums += torch.stack([song_hsic(piece_a, piece_a),
+                                 song_hsic(piece_b, piece_b),
+                                 song_hsic(piece_a, piece_b)])
+    assert out["cka"] == pytest.approx(float(sums[2] / (sums[0] * sums[1]).sqrt()),
+                                       rel=1e-12)
+
+
+def test_a_piece_too_small_for_the_estimator_is_skipped():
+    """Song's estimator divides by the token count less three. A batch of 66
+    cut into pieces of 32 leaves a piece of 2, which is left out."""
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(size=66),
+                             "A@add_12", tokens=None, cka=True, cka_chunk=32)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_the_cka_floor_falls_when_the_correspondence_is_destroyed():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, null=True, cka=True)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+    assert abs(out["cka_null"]) < 0.2
+
+
+def test_cka_is_measured_only_when_asked_for():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, null=True, cka=True)
+    assert {"cka", "cka_null"} <= set(out)
+    alone = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                               tokens=640, null=False, cka=True)
+    assert "cka" in alone and "cka_null" not in alone
+
+
+def test_cka_refuses_a_coder_that_never_fires():
+    from stitch.compare import firing_correlation
+    with pytest.raises(ValueError, match="normalise CKA"):
+        firing_correlation(Fires(), Silent(), activation_stream(), "A@add_12",
+                           tokens=640, cka=True)
+
+
+def test_a_firing_comparison_records_cka_and_its_floor(tmp_path):
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    b = runnable(tmp_path / "b", seed=1)
+    record = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640,
+                            cka=True)
+    assert -1.0 <= record["firing_cka"] <= 1.0
+    assert "firing_null_cka" in record
+    plain = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640)
+    assert not any("cka" in key for key in plain)
+
+
+def test_a_coder_has_cka_one_with_its_own_copy(tmp_path):
+    import shutil
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    shutil.copytree(a, tmp_path / "b")
+    record = compare_firing(a, tmp_path / "b", activation_stream(), "A@add_12",
+                            tokens=640, null=False, cka=True)
+    assert record["firing_cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_every_pair_s_value_is_kept_by_kind():
+    from stitch.compare import pair_values
+
+    def valued(a, b, value):
+        record = banded(a, b, [0.0])
+        record["firing_cka"] = value
+        return record
+
+    records = [valued("case1-main-x16-topk-s0-a", "case1-main-x16-topk-s1-b", 0.8),
+               valued("case1-main-x16-topk-s0-a", "case1-main-x16-topk-s2-c", 0.7),
+               valued("case2-main-x16-topk-s0-d", "case2-main-x16-topk-s1-e", 0.6),
+               valued("case1-main-x16-topk-s0-a", "case2-main-x16-topk-s0-d", 0.4),
+               banded("case1-main-x16-topk-s1-b", "case2-main-x16-topk-s1-e", [0.0])]
+    assert pair_values(records, "firing_cka") == {
+        "across": [0.4], "case1-main-x16-topk": [0.8, 0.7],
+        "case2-main-x16-topk": [0.6]}
+
+
+def test_cka_reaches_the_summary_as_its_own_chain():
+    from stitch.compare import summarise
+    records = [{"a": "case1-main-x16-topk-s0-a", "b": "case1-main-x16-topk-s1-b",
+                "firing_cka": 0.8},
+               {"a": "case1-main-x16-topk-s0-a", "b": "case2-main-x16-topk-s0-c",
+                "firing_cka": 0.5}]
+    chain = summarise(records, {"mean": 0.1}, key="firing_cka",
+                      shape_key="firing_cka_histogram")
+    assert chain["across"]["mean"] == pytest.approx(0.5)
+    assert chain["within"]["case1-main-x16-topk"]["position"] == pytest.approx(
+        (0.5 - 0.1) / (0.8 - 0.1))

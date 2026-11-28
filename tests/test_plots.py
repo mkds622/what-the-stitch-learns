@@ -1093,3 +1093,26 @@ def test_the_tradeoff_can_be_coloured_by_objective(tmp_path):
         row["eval_explained_variance"] = 0.9
     assert plot_tradeoff(records, tmp_path / "by_objective.png",
                          label_by="objective").exists()
+
+def test_the_pair_values_figure_is_written(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_pair_values
+    path = plot_pair_values({"case1-main-x16-topk": [0.81, 0.83, 0.80],
+                             "case2-main-x16-topk": [0.74, 0.76],
+                             "across": [0.55, 0.57, 0.56, 0.58]},
+                            tmp_path / "figures" / "cka_pairs.png", floor=0.02,
+                            title="block 12, CKA")
+    assert path.exists() and path.stat().st_size > 0
+
+
+def test_the_pair_values_figure_takes_a_single_pair(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_pair_values
+    assert plot_pair_values({"across": [0.5]}, tmp_path / "one.png").exists()
+
+
+def test_a_pair_values_figure_with_nothing_raises(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_pair_values
+    with pytest.raises(ValueError, match="nothing to plot"):
+        plot_pair_values({}, tmp_path / "none.png")

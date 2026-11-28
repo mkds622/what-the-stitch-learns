@@ -51,6 +51,15 @@ score equals the one-to-one pairing's; when they differ it accounts for every
 feature on both sides, where the one-to-one pairing leaves the surplus of the
 larger one unpaired.
 
+CKA
+---
+
+Every reading above pairs features. Linear CKA pairs nothing: it compares the
+two coders' codes over the same tokens as whole representations, and is
+unchanged by any rotation of either one, so it says how alike the two
+representations are without asking which feature is which. It needs shared
+inputs, so it exists only on the firing reading.
+
 Firing frequency
 ----------------
 
@@ -1350,6 +1359,32 @@ def by_kind(records: list[dict], key: str) -> dict[str, list[float]]:
             for name, rows in sorted(grouped.items()) if rows}
 
 
+def pair_values(records: list[dict], key: str) -> dict[str, list[float]]:
+    """Every pair's value of one number, by kind.
+
+    The summary keeps each kind's mean and spread; a figure that shows the
+    spread itself needs the values behind them. Split the way the ceilings
+    are: one entry per objective's seed repeats, named after it, and
+    ``across`` for the comparison.
+
+    Args:
+        records: comparison records.
+        key: which number, such as ``firing_cka``.
+
+    Returns:
+        One list per kind, in record order. A kind with no pair carrying the
+        number is left out.
+    """
+    grouped: dict[str, list[float]] = {}
+    for record in records:
+        if key not in record:
+            continue
+        name = (group_of(record["a"]) if same_configuration(record)
+                else "across")
+        grouped.setdefault(name, []).append(record[key])
+    return {name: values for name, values in sorted(grouped.items())}
+
+
 def representatives(pairs: list[tuple[Path, Path]],
                     records: list[dict]) -> dict[str, tuple[Path, Path]]:
     """One pair of runs of each kind, for the figures that draw features.
@@ -1458,12 +1493,60 @@ def load_coder(path: Path, device: torch.device | str = "cpu"):
     return coder.to(device).eval()
 
 
+#: Tokens per piece the CKA estimate is computed over. The estimator builds a
+#: tokens by tokens matrix for each piece, so a batch of the evaluation stream,
+#: 25,216 tokens, is cut into pieces of this size. The estimate is unbiased for
+#: any piece size, so this sets memory and speed and not what is measured.
+CKA_CHUNK = 1024
+
+#: The fewest tokens the estimator is defined on: it divides by the token
+#: count less three.
+CKA_MINIMUM = 4
+
+
+def _single_precision_gram(x: Tensor, y: Tensor) -> Tensor:
+    """The linear kernel, multiplied in single precision and handed on in double.
+
+    The products are where the time goes and single precision is enough for
+    them: each entry is a sum of a few hundred non-negative products. The
+    estimator then adds and subtracts sums over the whole matrix, which is
+    where single precision loses digits, so that part runs in double.
+    """
+    return (x.to(torch.float32) @ y.to(torch.float32).T).to(torch.float64)
+
+
+def song_hsic(x: Tensor, y: Tensor) -> Tensor:
+    """HSIC between two sets of codes over the same tokens, unbiased in the tokens.
+
+    The library's estimator after Song et al. (2007), with a linear kernel. It
+    corrects for the tokens being a sample and for nothing else, so it
+    estimates the dependence between these two dictionaries as they are. The
+    library's default, after Chun et al. (2025), also treats the features as a
+    sample from a larger population and drops every feature's pairing with
+    itself; in a sparse dictionary nearly all of a dictionary's dependence on
+    itself sits in those pairings, so its estimate of the denominator falls to
+    near zero or below and the ratio is not a CKA.
+
+    Args:
+        x: ``(tokens, features_a)``.
+        y: ``(tokens, features_b)``, the same tokens in the same order.
+
+    Returns:
+        A scalar, in double precision.
+    """
+    from nn_lib.analysis.similarity.cka import HSICEstimator, hsic
+
+    return hsic(x, y, estimator=HSICEstimator.SONG2007,
+                kernel_x=_single_precision_gram, kernel_y=_single_precision_gram)
+
+
 @torch.no_grad()
 def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int | None,
                        scale_a: float = 1.0, scale_b: float = 1.0,
                        binary: bool = False, null: bool = False,
                        device: torch.device | str = "cpu",
-                       seed: int = 0) -> dict:
+                       seed: int = 0, cka: bool = False,
+                       cka_chunk: int = CKA_CHUNK) -> dict:
     """How together every feature of one coder fires with every feature of the other.
 
     Accumulated in one streaming pass rather than materialised: the per-token
@@ -1506,6 +1589,14 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
             backbone runs once rather than twice.
         device: where to run.
         seed: for the shuffle, so a floor is reproducible.
+        cka: also measure linear CKA between the two coders' codes, in the
+            same pass, from the same codes the correlation reads, so under
+            ``binary`` it is CKA between the firing patterns. Accumulated the
+            way the library's streaming CKA accumulates it, one HSIC estimate
+            per piece summed over the stream, with :func:`song_hsic`. With
+            ``null``, also measured with the same shuffled order the
+            correlation floor uses.
+        cka_chunk: tokens per piece for the CKA estimate.
 
     Returns:
         ``correlation``, ``(features_a, features_b)`` in ``[-1, 1]`` and zero
@@ -1514,11 +1605,14 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
         each feature fired on, measured over these tokens so the frequency
         bands belong to this pass and not a different one; ``tokens``, how many
         were read; and ``null``, the same matrix with the correspondence
-        destroyed, when it was asked for.
+        destroyed, when it was asked for. With ``cka``, also ``cka`` and, with
+        ``null``, ``cka_null``.
 
     Raises:
-        ValueError: if the stream produced nothing, or the two coders read
-            different widths and so cannot be fed the same tokens.
+        ValueError: if the stream produced nothing, the two coders read
+            different widths and so cannot be fed the same tokens, or ``cka``
+            was asked for and either coder's codes do not vary, which leaves
+            nothing to normalise by.
     """
     if coder_a.d_in != coder_b.d_in:
         raise ValueError(
@@ -1549,6 +1643,12 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
     fired_a, fired_b = vector(width_a), vector(width_b)
     seen = 0
 
+    # The three HSIC sums CKA is the ratio of, and the fourth for its floor.
+    # The library's streaming CKA sums one estimate per batch without weighting
+    # by its size, since each is an unbiased estimate of the same quantity;
+    # the same is done here, one estimate per piece.
+    hsic_aa = hsic_bb = hsic_ab = hsic_null = 0.0
+
     for batch in batches:
         if tokens is not None and seen >= tokens:
             break
@@ -1572,12 +1672,27 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
             latents_b = latents_b.to(torch.float32)
 
         cross += latents_a.T @ latents_b
+        reordered = None
         if shuffled is not None:
             # The same tokens in a different order. Every column's own
             # statistics are untouched, so the only thing removed is which
             # token each firing belonged to.
             order = torch.randperm(latents_b.shape[0], generator=generator).to(device)
-            shuffled += latents_a.T @ latents_b[order]
+            reordered = latents_b[order]
+            shuffled += latents_a.T @ reordered
+
+        if cka:
+            for start in range(0, latents_a.shape[0], cka_chunk):
+                piece_a = latents_a[start:start + cka_chunk]
+                if piece_a.shape[0] < CKA_MINIMUM:
+                    continue
+                piece_b = latents_b[start:start + cka_chunk]
+                hsic_aa += float(song_hsic(piece_a, piece_a))
+                hsic_bb += float(song_hsic(piece_b, piece_b))
+                hsic_ab += float(song_hsic(piece_a, piece_b))
+                if reordered is not None:
+                    hsic_null += float(song_hsic(
+                        piece_a, reordered[start:start + cka_chunk]))
 
         sum_a += latents_a.sum(dim=0, dtype=torch.float64)
         sum_b += latents_b.sum(dim=0, dtype=torch.float64)
@@ -1618,6 +1733,18 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
     }
     if shuffled is not None:
         result["null"] = normalise(shuffled)
+
+    if cka:
+        if hsic_aa <= 0 or hsic_bb <= 0:
+            raise ValueError(
+                "a coder's codes do not vary over these tokens, so there is "
+                "nothing to normalise CKA by")
+        scale = math.sqrt(hsic_aa * hsic_bb)
+        result["cka"] = hsic_ab / scale
+        if shuffled is not None:
+            # Normalised by the same two self terms: shuffling one side's
+            # order leaves how that side depends on itself unchanged.
+            result["cka_null"] = hsic_null / scale
     return result
 
 
@@ -1778,7 +1905,7 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
                    device: torch.device | str = "cpu",
                    pairing: tuple[Tensor, Tensor] | None = None,
                    keep_detail: bool = False, seed: int = 0,
-                   soft: bool = False) -> dict:
+                   soft: bool = False, cka: bool = False) -> dict:
     """Two runs compared by what their features respond to.
 
     One stream feeds both coders, so every number here is measured on the same
@@ -1822,6 +1949,9 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
             floor under ``firing_null_soft_`` names. This is the reading the
             soft matching score was defined on: correlations between units
             over the same inputs.
+        cka: also measure linear CKA between the two coders' codes, as
+            ``firing_cka``, and with ``null`` its floor, as
+            ``firing_null_cka``, from the same shuffled order.
 
     Returns:
         ``firing_`` fields mirroring the weight reading's, the
@@ -1841,7 +1971,7 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
     measured = firing_correlation(coder_a, coder_b, batches, source_key, tokens,
                                   scale_a=scale_a, scale_b=scale_b,
                                   binary=binary, null=null, device=device,
-                                  seed=seed)
+                                  seed=seed, cka=cka)
     scores = measured["correlation"]
 
     record = {f"firing_{key}": value for key, value in
@@ -1877,6 +2007,11 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
             for key, value in scores_soft_similarity(floor, close,
                                                      keep_distribution).items():
                 record[f"firing_null_{key}"] = value
+
+    if cka:
+        record["firing_cka"] = measured["cka"]
+        if "cka_null" in measured:
+            record["firing_null_cka"] = measured["cka_null"]
 
     if pairing is not None:
         rows, columns = pairing

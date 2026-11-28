@@ -70,6 +70,10 @@ seaborn==0.13.2
 scipy==1.18.1
 scikit-learn==1.9.1
 
+# Soft matching in the dictionary comparison: the exact optimal transport
+# solver (network simplex) the soft matching paper uses.
+POT==0.9.6.post1
+
 # Tests and linting.
 pytest==9.1.1
 black==26.10.0

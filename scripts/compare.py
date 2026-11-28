@@ -32,6 +32,11 @@ program over the whole matrix, on the decoder, the encoder and, with --firing,
 the firing. It gets its own floor, ceilings and across number, and a summary
 and a distribution figure in each set.
 
+With --firing, linear CKA between the two coders' codes is measured in the same
+pass unless --no-cka is given, with the library's estimator after Song et al.
+(2007), its floor from the same shuffled token order the firing floor uses. It
+gets a position figure and a figure of every pair's value in the firing set.
+
 Three of the figures draw individual features, which means reading them back
 out of the checkpoints of one pair of runs of each kind. Nothing about them is
 written to the comparison file, so those three can only be drawn while the
@@ -64,8 +69,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from stitch.compare import (                                          # noqa: E402
     by_kind, compare_firing, compare_runs, detail, from_grids, group_of,
-    load_dictionary, random_baseline, representatives, same_configuration,
-    shares, source_layer, summarise, write_comparison,
+    load_dictionary, pair_values, random_baseline, representatives,
+    same_configuration, shares, source_layer, summarise, write_comparison,
 )
 
 log = logging.getLogger("compare")
@@ -83,6 +88,8 @@ FIGURES = {
     "bands": "frequency_bands.png",
     "soft_summary": "soft_summary.png",
     "soft_distributions": "soft_distributions.png",
+    "cka_position": "cka_position.png",
+    "cka_pairs": "cka_pairs.png",
 }
 
 
@@ -285,6 +292,34 @@ def _draw_soft(directory: Path, chain: dict | None, title: str | None) -> None:
     plot_distributions(chain, directory / FIGURES["soft_distributions"], title=title)
 
 
+def _draw_cka(directory: Path, chain: dict | None, records: list[dict],
+              title: str | None) -> None:
+    """The two CKA figures of the firing set.
+
+    CKA is one number per pair with no distribution behind it, so of the
+    figures the other chains draw only the position applies. The second figure
+    shows every pair's value, which is the spread the position's means stand
+    for. Each is drawn only when there is something to put in it.
+    """
+    if not chain:
+        return
+
+    from stitch.plots import plot_pair_values, plot_position
+
+    directory = Path(directory)
+    heading = f"{title}, CKA" if title else "CKA"
+    floor = chain.get("random")
+    ceilings = [entry for entry in (chain.get("within") or {}).values()
+                if isinstance(entry, dict) and entry.get("n")]
+    if floor is not None and ceilings and (chain.get("across") or {}).get("n"):
+        plot_position(chain, directory / FIGURES["cka_position"], title=heading)
+
+    values = pair_values(records, "firing_cka")
+    if values:
+        plot_pair_values(values, directory / FIGURES["cka_pairs"], floor=floor,
+                         label="CKA", title=heading)
+
+
 def _figures(directory: Path, summary: dict, records: list[dict],
              pairs: list[tuple[Path, Path]], reading: str, assigning: bool,
              close: float, title: str | None,
@@ -330,6 +365,7 @@ def _figures(directory: Path, summary: dict, records: list[dict],
           by_kind(records, "firing_assigned_by_frequency") if assigning else None,
           firing_detail or None, close, title)
     _draw_soft(directory / "firing", summary.get("firing_soft"), title)
+    _draw_cka(directory / "firing", summary.get("firing_cka"), records, title)
 
 
 def main(argv=None) -> int:
@@ -365,6 +401,9 @@ def main(argv=None) -> int:
                              "and correlating their firing. Needs --config, "
                              "the checkpoints, the dataset and the backbone, "
                              "and is the slowest part of the comparison")
+    parser.add_argument("--no-cka", action="store_true", dest="no_cka",
+                        help="with --firing, skip linear CKA between the two "
+                             "coders' codes")
     parser.add_argument("--config", type=Path, default=None,
                         help="the configuration the runs were trained under, "
                              "for the dataset and the backbone. The depth is "
@@ -484,7 +523,8 @@ def main(argv=None) -> int:
                 close=args.close, binary=args.firing_binary, bands=args.bands,
                 keep_distribution=drawing, assign=assigning,
                 null=not args.no_firing_null, device=args.device,
-                pairing=pairing, keep_detail=wanted, soft=softening))
+                pairing=pairing, keep_detail=wanted, soft=softening,
+                cka=not args.no_cka))
 
             if wanted:
                 log.info("keeping the firing panel for %s from %s and %s",
@@ -555,6 +595,13 @@ def main(argv=None) -> int:
                 records, _firing_floor(records, "firing_null_soft_mean",
                                        "firing_null_soft_histogram"),
                 key="firing_soft_mean", shape_key="firing_soft_histogram")
+        if not args.no_cka:
+            # Its own chain: floor, ceilings and across number are all CKA.
+            # One number per pair, so there is no distribution to average.
+            summary["firing_cka"] = summarise(
+                records, _firing_floor(records, "firing_null_cka",
+                                       "firing_null_cka_histogram"),
+                key="firing_cka", shape_key="firing_cka_histogram")
 
     if assigning:
         # The same three-number chain, read off the one-to-one pairing. Kept
@@ -647,6 +694,8 @@ def main(argv=None) -> int:
                   "directions paired features that do not fire together.")
         if softening:
             report("firing, soft matching", summary["firing_soft"])
+        if not args.no_cka:
+            report("firing, linear CKA", summary["firing_cka"])
 
     print("\nOnly the encoder reading is comparable across the two objectives:\n"
           "the decoders write into different models' spaces.\n"
