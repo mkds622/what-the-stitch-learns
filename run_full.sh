@@ -5,6 +5,10 @@
 # depth. Every stage is skipped if its output already exists, so the script can
 # be stopped and started again without losing or repeating work.
 #
+# Everything is read from configs/case1_main.yaml and configs/case2_main.yaml;
+# the only settings given here are the seed and the depth. Every output is named
+# main3.
+#
 #   ./run_full.sh case1              # train case 1 only
 #   ./run_full.sh case2              # train case 2 only
 #   ./run_full.sh report             # tables and per-arm figures
@@ -45,12 +49,13 @@ METRICS=(
   eval_dead_or_dormant_wider
   train_dead
   baseline_ratio
+  substituted_top1
   agreement
   gate_passed
 )
 
-mkdir -p grids logs comparisons/main2
-mkdir -p figures/main2/case1 figures/main2/case2 figures/main2/both figures/main2/comparison
+mkdir -p grids logs comparisons/main3
+mkdir -p figures/main3/case1 figures/main3/case2 figures/main3/both figures/main3/comparison
 
 layers_for() {
   # One entry reads and reconstructs the same layer. Two read the first and
@@ -69,8 +74,8 @@ layers_for() {
 train_arm() {
   local objective="$1"
   for block in "${BLOCKS[@]}"; do
-    local out="grids/main2_${objective}_${block}.json"
-    local logfile="logs/main2_${objective}_${block}.log"
+    local out="grids/main3_${objective}_${block}.json"
+    local logfile="logs/main3_${objective}_${block}.log"
 
     echo "=== train ${objective} at ${block} -> ${out}"
 
@@ -90,10 +95,10 @@ train_arm() {
 
 report_arm() {
   local objective="$1"
-  local dir="figures/main2/${objective}"
+  local dir="figures/main3/${objective}"
 
   for block in "${BLOCKS[@]}"; do
-    local grid="grids/main2_${objective}_${block}.json"
+    local grid="grids/main3_${objective}_${block}.json"
     [[ -f "$grid" ]] || { echo "skipping ${grid}, not trained yet"; continue; }
 
     # One file per depth holding every metric's table, so a depth can be read
@@ -116,8 +121,8 @@ report_arm() {
 
   local grids=()
   for block in "${BLOCKS[@]}"; do
-    [[ -f "grids/main2_${objective}_${block}.json" ]] \
-      && grids+=("grids/main2_${objective}_${block}.json")
+    [[ -f "grids/main3_${objective}_${block}.json" ]] \
+      && grids+=("grids/main3_${objective}_${block}.json")
   done
   [[ ${#grids[@]} -gt 0 ]] || return
 
@@ -145,12 +150,12 @@ report_arm() {
 # ----------------------------------------------------------------------
 
 report_both() {
-  local dir="figures/main2/both"
+  local dir="figures/main3/both"
   local grids=()
   for objective in case1 case2; do
     for block in "${BLOCKS[@]}"; do
-      [[ -f "grids/main2_${objective}_${block}.json" ]] \
-        && grids+=("grids/main2_${objective}_${block}.json")
+      [[ -f "grids/main3_${objective}_${block}.json" ]] \
+        && grids+=("grids/main3_${objective}_${block}.json")
     done
   done
   [[ ${#grids[@]} -gt 0 ]] || return
@@ -178,8 +183,8 @@ report_both() {
 
 compare_depth() {
   local block="$1"
-  local one="grids/main2_case1_${block}.json"
-  local two="grids/main2_case2_${block}.json"
+  local one="grids/main3_case1_${block}.json"
+  local two="grids/main3_case2_${block}.json"
 
   if [[ ! -f "$one" || ! -f "$two" ]]; then
     echo "skipping ${block}, both arms must be trained first"
@@ -189,8 +194,12 @@ compare_depth() {
   # The configuration supplies the dataset and the backbone. The depth comes
   # from the runs themselves, so one configuration serves every depth and
   # there is no way to compare at the wrong one.
-  local out="comparisons/main2/${block}.json"
-  local figures="figures/main2/comparison/${block}"
+  #
+  # Every reading the comparison has is on by default: the decoder and
+  # encoder directions, the firing, soft matching on all three, linear CKA on
+  # the firing, and both dictionary figures in each figure set.
+  local out="comparisons/main3/${block}.json"
+  local figures="figures/main3/comparison/${block}"
 
   echo "=== compare ${block} -> ${out}"
   $DRY env CUDA_VISIBLE_DEVICES="$GPU" python scripts/compare.py \
@@ -202,7 +211,7 @@ compare_depth() {
     --device cuda \
     --figures "$figures" \
     --title "block ${block}" \
-    2>&1 | tee -a "logs/main2_compare_${block}.log"
+    2>&1 | tee -a "logs/main3_compare_${block}.log"
 }
 
 # ----------------------------------------------------------------------
