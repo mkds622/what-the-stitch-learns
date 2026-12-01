@@ -1,0 +1,129 @@
+{
+  "env": {
+    "time": "2026-11-22T19:33:53",
+    "python": "3.12.3",
+    "torch": "2.14.0+cu130",
+    "cuda": "13.0",
+    "gpu": {
+      "available": true,
+      "name": "NVIDIA RTX A6000",
+      "total_memory_gb": 47.45,
+      "capability": "8.6",
+      "driver": "615.71.10"
+    }
+  },
+  "args": {
+    "config": "configs/case2_main.yaml",
+    "blocks": [
+      "add_12"
+    ],
+    "batch_sizes": [
+      16,
+      64
+    ],
+    "warmup": 3,
+    "iters": 5,
+    "tokens": 400000000,
+    "runs_per_depth": 10,
+    "loader_batch": 128,
+    "loader_batches": 10,
+    "no_loader": false,
+    "n_images": null,
+    "pretrained": false,
+    "out": "benchmarks",
+    "quick": true
+  },
+  "depths": [
+    {
+      "block": "add_12",
+      "tokens_per_image": 197,
+      "d_in": 768,
+      "d_latent": 12288,
+      "k": 115,
+      "aux_k": 614,
+      "trainable_parameters": 4,
+      "sizes": [
+        {
+          "images": 16,
+          "tokens": 3152,
+          "direct_case3": {
+            "seconds_per_step": 0.04223575722426176,
+            "images_per_second": 378.82592976950383,
+            "tokens_per_second": 74628.70816459226,
+            "peak_gb": 1.727
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.03182779280468821,
+            "images_per_second": 502.7052959086503,
+            "tokens_per_second": 99032.94329400412,
+            "peak_gb": 1.727
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.036361209210008384,
+            "images_per_second": 440.0293705192845,
+            "tokens_per_second": 86685.78599229905,
+            "peak_gb": 1.438
+          },
+          "cached": {
+            "seconds_per_step": 0.026367112435400485,
+            "images_per_second": 606.8165423574559,
+            "tokens_per_second": 119542.8588444188,
+            "peak_gb": 1.727
+          }
+        },
+        {
+          "images": 64,
+          "tokens": 12608,
+          "direct_case3": {
+            "seconds_per_step": 0.14814302837476134,
+            "images_per_second": 432.01492977514613,
+            "tokens_per_second": 85106.94116570379,
+            "peak_gb": 4.21
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.10943734422326087,
+            "images_per_second": 584.8095131898936,
+            "tokens_per_second": 115207.47409840903,
+            "peak_gb": 4.21
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.1256163904443383,
+            "images_per_second": 509.4876534313326,
+            "tokens_per_second": 100369.06772597252,
+            "peak_gb": 3.284
+          },
+          "cached": {
+            "seconds_per_step": 0.08970759268850088,
+            "images_per_second": 713.4290206876079,
+            "tokens_per_second": 140545.51707545875,
+            "peak_gb": 4.209
+          }
+        }
+      ]
+    }
+  ],
+  "loader": {
+    "batch_size": 128,
+    "workers": 8,
+    "images_per_second": 2407.7677975202246,
+    "dataset_images": 126683
+  },
+  "projection": {
+    "tokens": 400000000,
+    "runs_per_depth": 10,
+    "depths": {
+      "add_12": {
+        "images_per_run": 2030456.8527918782,
+        "direct_images_per_second": 432.01492977514613,
+        "direct_hours_per_run": 1.3055469928683847,
+        "cached_images_per_second": 713.4290206876079,
+        "cached_hours_per_run": 0.7905702965357171,
+        "cache_bytes_per_image": 304592,
+        "disk_read_gb_per_second_needed": 0.21730477226927986,
+        "cache_gb": 38.586628336
+      }
+    },
+    "grid_hours_direct": 13.055469928683847,
+    "grid_hours_cached": 7.905702965357171
+  }
+}

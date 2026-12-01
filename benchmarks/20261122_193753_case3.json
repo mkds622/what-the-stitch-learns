@@ -1,0 +1,702 @@
+{
+  "env": {
+    "time": "2026-11-22T19:34:46",
+    "python": "3.12.3",
+    "torch": "2.14.0+cu130",
+    "cuda": "13.0",
+    "gpu": {
+      "available": true,
+      "name": "NVIDIA RTX A6000",
+      "total_memory_gb": 47.45,
+      "capability": "8.6",
+      "driver": "615.71.10"
+    }
+  },
+  "args": {
+    "config": "configs/case2_main.yaml",
+    "blocks": [
+      "add_4",
+      "add_12",
+      "add_20",
+      "add_24"
+    ],
+    "batch_sizes": [
+      16,
+      32,
+      64,
+      128,
+      256
+    ],
+    "warmup": 3,
+    "iters": 10,
+    "tokens": 400000000,
+    "runs_per_depth": 10,
+    "loader_batch": 128,
+    "loader_batches": 50,
+    "no_loader": false,
+    "n_images": null,
+    "pretrained": false,
+    "out": "benchmarks",
+    "quick": false
+  },
+  "depths": [
+    {
+      "block": "add_4",
+      "tokens_per_image": 197,
+      "d_in": 768,
+      "d_latent": 12288,
+      "k": 115,
+      "aux_k": 614,
+      "trainable_parameters": 4,
+      "sizes": [
+        {
+          "images": 16,
+          "tokens": 3152,
+          "direct_case3": {
+            "seconds_per_step": 0.04686936940997839,
+            "images_per_second": 341.37433896419424,
+            "tokens_per_second": 67250.74477594627,
+            "peak_gb": 1.893
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.03633329533040523,
+            "images_per_second": 440.36743308032743,
+            "tokens_per_second": 86752.38431682451,
+            "peak_gb": 1.892
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.040802183700725435,
+            "images_per_second": 392.13587481876687,
+            "tokens_per_second": 77250.76733929708,
+            "peak_gb": 1.604
+          },
+          "cached": {
+            "seconds_per_step": 0.03426218261010945,
+            "images_per_second": 466.98717889849246,
+            "tokens_per_second": 91996.47424300302,
+            "peak_gb": 1.893
+          }
+        },
+        {
+          "images": 32,
+          "tokens": 6304,
+          "direct_case3": {
+            "seconds_per_step": 0.0845380415674299,
+            "images_per_second": 378.52781312039156,
+            "tokens_per_second": 74569.97918471714,
+            "peak_gb": 2.941
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.06529959267936647,
+            "images_per_second": 490.04899857685393,
+            "tokens_per_second": 96539.65271964022,
+            "peak_gb": 2.938
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.07301545199006795,
+            "images_per_second": 438.26339668968774,
+            "tokens_per_second": 86337.88914786848,
+            "peak_gb": 2.438
+          },
+          "cached": {
+            "seconds_per_step": 0.061164849111810325,
+            "images_per_second": 523.1763090186569,
+            "tokens_per_second": 103065.7328766754,
+            "peak_gb": 2.94
+          }
+        },
+        {
+          "images": 64,
+          "tokens": 12608,
+          "direct_case3": {
+            "seconds_per_step": 0.1641899926122278,
+            "images_per_second": 389.79233132162096,
+            "tokens_per_second": 76789.08927035933,
+            "peak_gb": 5.032
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.12553333998657762,
+            "images_per_second": 509.82472072234407,
+            "tokens_per_second": 100435.46998230177,
+            "peak_gb": 5.031
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.14205473656766116,
+            "images_per_second": 450.53055988398233,
+            "tokens_per_second": 88754.52029714453,
+            "peak_gb": 4.104
+          },
+          "cached": {
+            "seconds_per_step": 0.11856116759590804,
+            "images_per_second": 539.8057500423002,
+            "tokens_per_second": 106341.73275833315,
+            "peak_gb": 5.03
+          }
+        },
+        {
+          "images": 128,
+          "tokens": 25216,
+          "direct_case3": {
+            "seconds_per_step": 0.3042341929860413,
+            "images_per_second": 420.7285142530735,
+            "tokens_per_second": 82883.51730785548,
+            "peak_gb": 9.206
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.23315285230055452,
+            "images_per_second": 548.9960716199893,
+            "tokens_per_second": 108152.22610913788,
+            "peak_gb": 9.208
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.264239703072235,
+            "images_per_second": 484.408658168257,
+            "tokens_per_second": 95428.50565914663,
+            "peak_gb": 7.433
+          },
+          "cached": {
+            "seconds_per_step": 0.21927861259318887,
+            "images_per_second": 583.7322595499488,
+            "tokens_per_second": 114995.25513133992,
+            "peak_gb": 9.204
+          }
+        },
+        {
+          "images": 256,
+          "tokens": 50432,
+          "direct_case3": {
+            "seconds_per_step": 0.5989032607059925,
+            "images_per_second": 427.44799835991023,
+            "tokens_per_second": 84207.25567690232,
+            "peak_gb": 17.542
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.46080492679029705,
+            "images_per_second": 555.5496157194959,
+            "tokens_per_second": 109443.27429674071,
+            "peak_gb": 17.54
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.5223641041200608,
+            "images_per_second": 490.0796168435812,
+            "tokens_per_second": 96545.6845181855,
+            "peak_gb": 14.073
+          },
+          "cached": {
+            "seconds_per_step": 0.4346865747123957,
+            "images_per_second": 588.9300817937127,
+            "tokens_per_second": 116019.22611336141,
+            "peak_gb": 17.542
+          }
+        }
+      ]
+    },
+    {
+      "block": "add_12",
+      "tokens_per_image": 197,
+      "d_in": 768,
+      "d_latent": 12288,
+      "k": 115,
+      "aux_k": 614,
+      "trainable_parameters": 4,
+      "sizes": [
+        {
+          "images": 16,
+          "tokens": 3152,
+          "direct_case3": {
+            "seconds_per_step": 0.04327919390052557,
+            "images_per_second": 369.6926527045528,
+            "tokens_per_second": 72829.4525827969,
+            "peak_gb": 1.867
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.032495077280327675,
+            "images_per_second": 492.3822726122982,
+            "tokens_per_second": 96999.30770462276,
+            "peak_gb": 1.867
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.03712323601357639,
+            "images_per_second": 430.9969097022851,
+            "tokens_per_second": 84906.39121135016,
+            "peak_gb": 1.579
+          },
+          "cached": {
+            "seconds_per_step": 0.026957870088517667,
+            "images_per_second": 593.5186996399608,
+            "tokens_per_second": 116923.18382907227,
+            "peak_gb": 1.867
+          }
+        },
+        {
+          "images": 32,
+          "tokens": 6304,
+          "direct_case3": {
+            "seconds_per_step": 0.07763676540926098,
+            "images_per_second": 412.1758529134039,
+            "tokens_per_second": 81198.64302394057,
+            "peak_gb": 2.696
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.05777274579741061,
+            "images_per_second": 553.8943935988974,
+            "tokens_per_second": 109117.19553898279,
+            "peak_gb": 2.697
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.06621112027205527,
+            "images_per_second": 483.3025006753399,
+            "tokens_per_second": 95210.59263304196,
+            "peak_gb": 2.194
+          },
+          "cached": {
+            "seconds_per_step": 0.047674715891480444,
+            "images_per_second": 671.2153266490353,
+            "tokens_per_second": 132229.41934985996,
+            "peak_gb": 2.695
+          }
+        },
+        {
+          "images": 64,
+          "tokens": 12608,
+          "direct_case3": {
+            "seconds_per_step": 0.15145426797680556,
+            "images_per_second": 422.56980179522753,
+            "tokens_per_second": 83246.25095365982,
+            "peak_gb": 4.35
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.11170442192815244,
+            "images_per_second": 572.940613229836,
+            "tokens_per_second": 112869.3008062777,
+            "peak_gb": 4.35
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.12885776897892356,
+            "images_per_second": 496.6716443031702,
+            "tokens_per_second": 97844.31392772452,
+            "peak_gb": 3.423
+          },
+          "cached": {
+            "seconds_per_step": 0.09161490299738943,
+            "images_per_second": 698.5763004281484,
+            "tokens_per_second": 137619.53118434525,
+            "peak_gb": 4.351
+          }
+        },
+        {
+          "images": 128,
+          "tokens": 25216,
+          "direct_case3": {
+            "seconds_per_step": 0.27886167508549986,
+            "images_per_second": 459.008933230982,
+            "tokens_per_second": 90424.75984650345,
+            "peak_gb": 7.657
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.2061414062976837,
+            "images_per_second": 620.9329910903895,
+            "tokens_per_second": 122323.79924480672,
+            "peak_gb": 7.656
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.23811111687682568,
+            "images_per_second": 537.5641493723878,
+            "tokens_per_second": 105900.1374263604,
+            "peak_gb": 5.878
+          },
+          "cached": {
+            "seconds_per_step": 0.16797061846591532,
+            "images_per_second": 762.0380348005555,
+            "tokens_per_second": 150121.49285570942,
+            "peak_gb": 7.654
+          }
+        },
+        {
+          "images": 256,
+          "tokens": 50432,
+          "direct_case3": {
+            "seconds_per_step": 0.5459201036952436,
+            "images_per_second": 468.9330879503759,
+            "tokens_per_second": 92379.81832622406,
+            "peak_gb": 14.251
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.40396315827965734,
+            "images_per_second": 633.7211568753387,
+            "tokens_per_second": 124843.06790444172,
+            "peak_gb": 14.249
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.4651945290155709,
+            "images_per_second": 550.3074177199346,
+            "tokens_per_second": 108410.56129082711,
+            "peak_gb": 10.779
+          },
+          "cached": {
+            "seconds_per_step": 0.32973516010679305,
+            "images_per_second": 776.380656273016,
+            "tokens_per_second": 152946.98928578416,
+            "peak_gb": 14.248
+          }
+        }
+      ]
+    },
+    {
+      "block": "add_20",
+      "tokens_per_image": 197,
+      "d_in": 768,
+      "d_latent": 12288,
+      "k": 115,
+      "aux_k": 614,
+      "trainable_parameters": 4,
+      "sizes": [
+        {
+          "images": 16,
+          "tokens": 3152,
+          "direct_case3": {
+            "seconds_per_step": 0.039210662618279456,
+            "images_per_second": 408.0522728157373,
+            "tokens_per_second": 80386.29774470025,
+            "peak_gb": 1.843
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.028288976335898042,
+            "images_per_second": 565.5913388317406,
+            "tokens_per_second": 111421.49374985289,
+            "peak_gb": 1.844
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.03304174430668354,
+            "images_per_second": 484.23593656233186,
+            "tokens_per_second": 95394.47950277937,
+            "peak_gb": 1.556
+          },
+          "cached": {
+            "seconds_per_step": 0.019108909601345658,
+            "images_per_second": 837.30575599527,
+            "tokens_per_second": 164949.2339310682,
+            "peak_gb": 1.844
+          }
+        },
+        {
+          "images": 32,
+          "tokens": 6304,
+          "direct_case3": {
+            "seconds_per_step": 0.0696908756159246,
+            "images_per_second": 459.1705831959427,
+            "tokens_per_second": 90456.60488960071,
+            "peak_gb": 2.452
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.04952017948962748,
+            "images_per_second": 646.2012119060015,
+            "tokens_per_second": 127301.6387454823,
+            "peak_gb": 2.451
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.05823958730325103,
+            "images_per_second": 549.4544429612348,
+            "tokens_per_second": 108242.52526336326,
+            "peak_gb": 1.95
+          },
+          "cached": {
+            "seconds_per_step": 0.032794606499373914,
+            "images_per_second": 975.770207842284,
+            "tokens_per_second": 192226.73094492994,
+            "peak_gb": 2.452
+          }
+        },
+        {
+          "images": 64,
+          "tokens": 12608,
+          "direct_case3": {
+            "seconds_per_step": 0.13593367161229253,
+            "images_per_second": 470.8178572748303,
+            "tokens_per_second": 92751.11788314157,
+            "peak_gb": 3.669
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.09598579131998122,
+            "images_per_second": 666.7653526619123,
+            "tokens_per_second": 131352.77447439672,
+            "peak_gb": 3.67
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.11318984250538051,
+            "images_per_second": 565.4217603223341,
+            "tokens_per_second": 111388.0867834998,
+            "peak_gb": 2.743
+          },
+          "cached": {
+            "seconds_per_step": 0.06230198657140136,
+            "images_per_second": 1027.2545631695489,
+            "tokens_per_second": 202369.14894440112,
+            "peak_gb": 3.67
+          }
+        },
+        {
+          "images": 128,
+          "tokens": 25216,
+          "direct_case3": {
+            "seconds_per_step": 0.24893857389688492,
+            "images_per_second": 514.1830693262508,
+            "tokens_per_second": 101294.06465727142,
+            "peak_gb": 6.104
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.17489901892840862,
+            "images_per_second": 731.850874774742,
+            "tokens_per_second": 144174.62233062417,
+            "peak_gb": 6.104
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.20713569559156894,
+            "images_per_second": 617.9523989548907,
+            "tokens_per_second": 121736.62259411346,
+            "peak_gb": 4.326
+          },
+          "cached": {
+            "seconds_per_step": 0.11259195287711918,
+            "images_per_second": 1136.848564476867,
+            "tokens_per_second": 223959.16720194282,
+            "peak_gb": 6.104
+          }
+        },
+        {
+          "images": 256,
+          "tokens": 50432,
+          "direct_case3": {
+            "seconds_per_step": 0.485727977193892,
+            "images_per_second": 527.0439670346813,
+            "tokens_per_second": 103827.6615058322,
+            "peak_gb": 10.958
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.341603692015633,
+            "images_per_second": 749.4064203155174,
+            "tokens_per_second": 147633.0648021569,
+            "peak_gb": 10.957
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.4026578739285469,
+            "images_per_second": 635.7754723689524,
+            "tokens_per_second": 125247.76805668362,
+            "peak_gb": 7.491
+          },
+          "cached": {
+            "seconds_per_step": 0.22008219161070883,
+            "images_per_second": 1163.2017935046022,
+            "tokens_per_second": 229150.7533204066,
+            "peak_gb": 10.957
+          }
+        }
+      ]
+    },
+    {
+      "block": "add_24",
+      "tokens_per_image": 197,
+      "d_in": 768,
+      "d_latent": 12288,
+      "k": 115,
+      "aux_k": 614,
+      "trainable_parameters": 4,
+      "sizes": [
+        {
+          "images": 16,
+          "tokens": 3152,
+          "direct_case3": {
+            "seconds_per_step": 0.03700908049941063,
+            "images_per_second": 432.3263313784518,
+            "tokens_per_second": 85168.287281555,
+            "peak_gb": 1.478
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.025842810980975628,
+            "images_per_second": 619.1276951945558,
+            "tokens_per_second": 121968.15595332751,
+            "peak_gb": 1.478
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.030581336468458176,
+            "images_per_second": 523.1949236915307,
+            "tokens_per_second": 103069.39996723154,
+            "peak_gb": 1.27
+          },
+          "cached": {
+            "seconds_per_step": 0.015083341533318162,
+            "images_per_second": 1060.7729039786705,
+            "tokens_per_second": 208972.2620837981,
+            "peak_gb": 1.478
+          }
+        },
+        {
+          "images": 32,
+          "tokens": 6304,
+          "direct_case3": {
+            "seconds_per_step": 0.06521462872624398,
+            "images_per_second": 490.68745195696266,
+            "tokens_per_second": 96665.42803552165,
+            "peak_gb": 1.979
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.04506800463423133,
+            "images_per_second": 710.0380915398782,
+            "tokens_per_second": 139877.504033356,
+            "peak_gb": 1.979
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.05372216426767409,
+            "images_per_second": 595.6573126979392,
+            "tokens_per_second": 117344.49060149402,
+            "peak_gb": 1.617
+          },
+          "cached": {
+            "seconds_per_step": 0.02510372786782682,
+            "images_per_second": 1274.7110775133724,
+            "tokens_per_second": 251118.08227013436,
+            "peak_gb": 1.979
+          }
+        },
+        {
+          "images": 64,
+          "tokens": 12608,
+          "direct_case3": {
+            "seconds_per_step": 0.1277451475150883,
+            "images_per_second": 500.99750358377247,
+            "tokens_per_second": 98696.50820600319,
+            "peak_gb": 2.977
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.08767112288624049,
+            "images_per_second": 730.0009158436872,
+            "tokens_per_second": 143810.18042120637,
+            "peak_gb": 2.977
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.10474286028183996,
+            "images_per_second": 611.0201671769331,
+            "tokens_per_second": 120370.97293385582,
+            "peak_gb": 2.298
+          },
+          "cached": {
+            "seconds_per_step": 0.04718139162287116,
+            "images_per_second": 1356.4669840932802,
+            "tokens_per_second": 267223.9958663762,
+            "peak_gb": 2.977
+          }
+        },
+        {
+          "images": 128,
+          "tokens": 25216,
+          "direct_case3": {
+            "seconds_per_step": 0.23240109919570387,
+            "images_per_second": 550.7719216603696,
+            "tokens_per_second": 108502.06856709282,
+            "peak_gb": 4.979
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.1585754004307091,
+            "images_per_second": 807.1869889802404,
+            "tokens_per_second": 159015.83682910734,
+            "peak_gb": 4.979
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.19069290799088776,
+            "images_per_second": 671.2362895326787,
+            "tokens_per_second": 132233.54903793772,
+            "peak_gb": 3.61
+          },
+          "cached": {
+            "seconds_per_step": 0.08377319383434952,
+            "images_per_second": 1527.9350606245619,
+            "tokens_per_second": 301003.2069430387,
+            "peak_gb": 4.978
+          }
+        },
+        {
+          "images": 256,
+          "tokens": 50432,
+          "direct_case3": {
+            "seconds_per_step": 0.4518780179787427,
+            "images_per_second": 566.5245703809446,
+            "tokens_per_second": 111605.3403650461,
+            "peak_gb": 8.963
+          },
+          "direct_case4": {
+            "seconds_per_step": 0.30784681951627135,
+            "images_per_second": 831.5824097265654,
+            "tokens_per_second": 163821.7347161334,
+            "peak_gb": 8.96
+          },
+          "direct_case3_no_aux": {
+            "seconds_per_step": 0.36942316563799976,
+            "images_per_second": 692.9722437895412,
+            "tokens_per_second": 136515.5320265396,
+            "peak_gb": 6.226
+          },
+          "cached": {
+            "seconds_per_step": 0.1632511886768043,
+            "images_per_second": 1568.1355956728419,
+            "tokens_per_second": 308922.71234754985,
+            "peak_gb": 8.961
+          }
+        }
+      ]
+    }
+  ],
+  "loader": {
+    "batch_size": 128,
+    "workers": 8,
+    "images_per_second": 2075.240173085408,
+    "dataset_images": 126683
+  },
+  "projection": {
+    "tokens": 400000000,
+    "runs_per_depth": 10,
+    "depths": {
+      "add_4": {
+        "images_per_run": 2030456.8527918782,
+        "direct_images_per_second": 427.44799835991023,
+        "direct_hours_per_run": 1.3194956921222694,
+        "cached_images_per_second": 588.9300817937127,
+        "cached_hours_per_run": 0.9576956753921577,
+        "cache_bytes_per_image": 304592,
+        "disk_read_gb_per_second_needed": 0.17938339147371055,
+        "cache_gb": 38.586628336
+      },
+      "add_12": {
+        "images_per_run": 2030456.8527918782,
+        "direct_images_per_second": 468.9330879503759,
+        "direct_hours_per_run": 1.2027639058429471,
+        "cached_images_per_second": 776.380656273016,
+        "cached_hours_per_run": 0.7264681157175186,
+        "cache_bytes_per_image": 304592,
+        "disk_read_gb_per_second_needed": 0.2364793368555105,
+        "cache_gb": 38.586628336
+      },
+      "add_20": {
+        "images_per_run": 2030456.8527918782,
+        "direct_images_per_second": 527.0439670346813,
+        "direct_hours_per_run": 1.0701494139388834,
+        "cached_images_per_second": 1163.2017935046022,
+        "cached_hours_per_run": 0.48488215509268545,
+        "cache_bytes_per_image": 304592,
+        "disk_read_gb_per_second_needed": 0.35430196068715375,
+        "cache_gb": 38.586628336
+      },
+      "add_24": {
+        "images_per_run": 2030456.8527918782,
+        "direct_images_per_second": 566.5245703809446,
+        "direct_hours_per_run": 0.9955716343651798,
+        "cached_images_per_second": 1568.1355956728419,
+        "cached_hours_per_run": 0.3596728458932695,
+        "cache_bytes_per_image": 304592,
+        "disk_read_gb_per_second_needed": 0.4776415573571823,
+        "cache_gb": 38.586628336
+      }
+    },
+    "grid_hours_direct": 45.8798064626928,
+    "grid_hours_cached": 25.28718792095631
+  }
+}
