@@ -21,6 +21,7 @@ torch = pytest.importorskip("torch")
 
 from stitch.coder import (                                            # noqa: E402
     DeadFeatureTracker, SparseCoder, auxiliary_latents, build_coder, compute_loss,
+    descent_target, task_auxiliary_loss,
 )
 from stitch.config import Config                                      # noqa: E402
 
@@ -686,3 +687,141 @@ def test_the_term_falls_when_the_dead_features_are_trained_on_it():
         coder.normalize_decoder_columns()
 
     assert last["aux_loss"] < first["aux_loss"]
+
+
+# ----------------------------------------------------------------------
+# the auxiliary loss on a task gradient
+# ----------------------------------------------------------------------
+
+def test_each_token_of_the_target_has_an_activation_tokens_size():
+    torch.manual_seed(0)
+    gradient = torch.randn(TOKENS, D_OUT) * torch.logspace(-6, 2, TOKENS)[:, None]
+    norms = descent_target(gradient).norm(dim=-1)
+    assert torch.allclose(norms, torch.full((TOKENS,), D_OUT ** 0.5), rtol=1e-5)
+
+
+def test_the_target_points_down_the_gradient():
+    torch.manual_seed(0)
+    gradient = torch.randn(TOKENS, D_OUT)
+    cosine = torch.nn.functional.cosine_similarity(descent_target(gradient), -gradient, dim=-1)
+    assert torch.allclose(cosine, torch.ones(TOKENS), atol=1e-6)
+
+
+def test_a_token_with_no_gradient_stays_zero():
+    """The patch tokens at the last block, where the class token alone reaches the output."""
+    gradient = torch.zeros(TOKENS, D_OUT)
+    gradient[0] = torch.randn(D_OUT)
+    target = descent_target(gradient)
+    assert torch.equal(target[1:], torch.zeros(TOKENS - 1, D_OUT))
+    assert float(target[0].norm()) == pytest.approx(D_OUT ** 0.5, rel=1e-5)
+
+
+def test_the_target_is_single_precision_and_detached():
+    gradient = torch.randn(TOKENS, D_OUT, requires_grad=True)
+    target = descent_target(gradient.half())
+    assert target.dtype == torch.float32
+    assert not target.requires_grad
+
+
+def test_the_task_term_is_the_plain_mean_against_the_target(coder, x):
+    torch.manual_seed(2)
+    gradient = torch.randn(TOKENS, D_OUT)
+    dead = dead_tracker(coder.d_latent, [3, 7, 11]).dead_mask
+    pre = coder.pre_activations(x)
+
+    descent = -gradient
+    expected_target = descent / descent.norm(dim=-1, keepdim=True) * D_OUT ** 0.5
+    prediction = coder.decode_centred(auxiliary_latents(pre, dead, aux_k=2))
+    expected = ((prediction - expected_target) ** 2).mean()
+
+    got = task_auxiliary_loss(coder, pre, dead, aux_k=2, gradient=gradient)
+    assert torch.allclose(got, expected, rtol=1e-6)
+
+
+def test_the_task_term_does_not_depend_on_the_gradients_size(coder, x):
+    """Scaled as a whole or token by token, the term is the same."""
+    torch.manual_seed(2)
+    gradient = torch.randn(TOKENS, D_OUT)
+    dead = dead_tracker(coder.d_latent, [3, 7, 11]).dead_mask
+    pre = coder.pre_activations(x)
+
+    one = task_auxiliary_loss(coder, pre, dead, aux_k=2, gradient=gradient).detach()
+    assert float(one) > 0
+    for scaled in (gradient * 1e-6, gradient * 1e3,
+                   gradient * torch.logspace(-6, 2, TOKENS)[:, None]):
+        assert torch.allclose(one, task_auxiliary_loss(coder, pre, dead, aux_k=2,
+                                                       gradient=scaled).detach(), rtol=1e-5)
+
+
+def test_nothing_dead_means_no_task_term(coder, x):
+    dead = torch.zeros(coder.d_latent, dtype=torch.bool)
+    got = task_auxiliary_loss(coder, coder.pre_activations(x), dead, aux_k=4,
+                              gradient=torch.randn(TOKENS, D_OUT))
+    assert float(got.detach()) == 0.0
+
+
+def test_no_gradient_flows_into_the_task_target(coder, x):
+    gradient = torch.randn(TOKENS, D_OUT, requires_grad=True)
+    dead = dead_tracker(coder.d_latent, [3, 7, 11]).dead_mask
+    task_auxiliary_loss(coder, coder.pre_activations(x), dead, aux_k=2,
+                        gradient=gradient).backward()
+    assert gradient.grad is None
+
+
+def test_the_task_term_moves_only_the_dead_features():
+    """Dead features receive a gradient from it; live ones receive none."""
+    torch.manual_seed(0)
+    coder = SparseCoder(D_IN, D_OUT, EXPANSION, sparsity="topk", k=2)
+    batch = torch.randn(TOKENS, D_IN)
+    silent = silent_features(coder, batch)
+    assert silent, "the fixture is meant to leave some features unselected"
+    live = torch.ones(coder.d_latent, dtype=torch.bool)
+    live[silent] = False
+
+    coder.zero_grad()
+    task_auxiliary_loss(coder, coder.pre_activations(batch),
+                        dead_tracker(coder.d_latent, silent).dead_mask,
+                        aux_k=len(silent),
+                        gradient=torch.randn(TOKENS, D_OUT)).backward()
+
+    assert float(coder.encoder.weight.grad[silent].abs().sum()) > 0.0
+    assert float(coder.encoder.weight.grad[live].abs().sum()) == 0.0
+    assert float(coder.decoder.weight.grad[:, live].abs().sum()) == 0.0
+
+
+def test_the_task_term_falls_when_the_dead_features_are_trained_on_it():
+    torch.manual_seed(0)
+    coder = SparseCoder(D_IN, D_OUT, EXPANSION, sparsity="topk", k=2)
+    batch = torch.randn(256, D_IN)
+    gradient = torch.randn(256, D_OUT) * 1e-4
+    dead = dead_tracker(coder.d_latent, [0, 1, 2, 3]).dead_mask
+    optimiser = torch.optim.Adam(coder.parameters(), lr=1e-2)
+
+    def term():
+        return task_auxiliary_loss(coder, coder.pre_activations(batch), dead,
+                                   aux_k=4, gradient=gradient)
+
+    first = float(term().detach())
+    for _ in range(200):
+        optimiser.zero_grad()
+        term().backward()
+        coder.project_decoder_gradient()
+        optimiser.step()
+        coder.normalize_decoder_columns()
+
+    assert float(term().detach()) < first
+
+
+def test_the_residual_term_is_unchanged(coder, x):
+    """compute_loss still fits the residual by the plain mean."""
+    dead = [0, 1, 2]
+    _, metrics = compute_loss(coder, x, x, coeff=0.0,
+                              tracker=dead_tracker(coder.d_latent, dead),
+                              aux_coeff=1.0, aux_k=2)
+
+    with torch.no_grad():
+        reconstruction, _, pre = coder(x, return_pre_activations=True)
+        selected = auxiliary_latents(pre, dead_tracker(coder.d_latent, dead).dead_mask, 2)
+        expected = ((coder.decode_centred(selected) - (x - reconstruction)) ** 2).mean()
+
+    assert metrics["aux_loss"] == pytest.approx(float(expected), rel=1e-6)

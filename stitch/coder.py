@@ -416,6 +416,57 @@ def auxiliary_latents(pre_activations: Tensor, dead: Tensor,
     return torch.zeros_like(pre_activations).scatter(-1, indices, values)
 
 
+def descent_target(gradient: Tensor) -> Tensor:
+    """The negative gradient, each token rescaled to the size of an activation token.
+
+    Each token's vector keeps its direction and is scaled to norm
+    ``sqrt(width)``, the mean token norm the activations are scaled to. A token
+    whose gradient is zero stays zero. Computed in float32 and detached.
+
+    Args:
+        gradient: ``(tokens, width)``, the task loss's gradient with respect to
+            the reconstruction.
+
+    Returns:
+        ``(tokens, width)``, float32.
+    """
+    descent = -gradient.detach().float()
+    norms = descent.norm(dim=-1, keepdim=True)
+    size = math.sqrt(descent.shape[-1])
+    factors = torch.where(norms > 0, size / norms.clamp_min(torch.finfo(norms.dtype).tiny),
+                          torch.zeros_like(norms))
+    return descent * factors
+
+
+def task_auxiliary_loss(coder: SparseCoder, pre_activations: Tensor, dead: Tensor,
+                        aux_k: int, gradient: Tensor) -> Tensor:
+    """The auxiliary loss on dead features when the loss is taken at a model's output.
+
+    The dead features are selected as in :func:`compute_loss` and decoded
+    without the decoder bias, and the result is fitted to
+    :func:`descent_target` of the task loss's gradient by the mean squared error
+    over all tokens and dimensions.
+
+    Args:
+        coder: the coder.
+        pre_activations: ``(tokens, d_latent)``, encoder output for the step.
+        dead: ``(d_latent,)`` boolean, from the tracker, read before its update.
+        aux_k: dead features used per token.
+        gradient: ``(tokens, d_out)``, the task loss's gradient with respect to
+            the reconstruction, one row per token in the order of
+            ``pre_activations``.
+
+    Returns:
+        A scalar, unweighted. Zero when nothing is dead.
+    """
+    selected = auxiliary_latents(pre_activations, dead, aux_k)
+    if selected is None:
+        return torch.zeros((), device=pre_activations.device)
+
+    prediction = coder.decode_centred(selected).float()
+    return torch.nn.functional.mse_loss(prediction, descent_target(gradient))
+
+
 def compute_loss(coder: SparseCoder, x: Tensor, target: Tensor,
                  coeff: float, tracker: "DeadFeatureTracker | None" = None,
                  aux_coeff: float = 0.0, aux_k: int = 0,
