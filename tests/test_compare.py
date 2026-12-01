@@ -883,6 +883,62 @@ def test_detail_returns_one_score_per_feature(tmp_path):
     assert len(out["squares"]) == 24
 
 
+def test_detail_carries_every_feature_in_its_own_order(tmp_path):
+    """The full figure draws this list, so it holds every live feature, in
+    the dictionary's own order, each with the score of its own pair."""
+    from stitch.compare import assignment, detail, load_dictionary
+    a = write_run(tmp_path / "a", unit(16, 24, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 24, seed=1))
+    out = detail(a, b, side="decoder")
+    rows, _, scores = assignment(load_dictionary(a)[0], load_dictionary(b)[0])
+    wanted = torch.full((24,), float("nan"))
+    wanted[rows] = scores.float()
+    assert len(out["full"]) == 24
+    assert torch.equal(torch.tensor(out["full"]), wanted)
+
+
+def test_detail_samples_evenly_across_the_dictionary(tmp_path):
+    """The sampled figure takes its features from the whole dictionary,
+    first and last included, not from the front."""
+    from stitch.compare import detail
+    a = write_run(tmp_path / "a", unit(16, 40, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 40, seed=1))
+    out = detail(a, b, side="decoder", squares=10)
+    taken = torch.linspace(0, 39, 10).round().long()
+    assert out["squares"] == [out["full"][index] for index in taken.tolist()]
+    assert taken[0] == 0 and taken[-1] == 39
+
+
+def test_a_feature_without_a_counterpart_has_no_score(tmp_path):
+    """When the other dictionary is smaller, the features the pairing leaves
+    out are kept in the full list, as having no score."""
+    import math
+    from stitch.compare import detail
+    a = write_run(tmp_path / "a", unit(16, 30, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 24, seed=1))
+    out = detail(a, b, side="decoder")
+    assert len(out["full"]) == 30
+    assert sum(math.isnan(value) for value in out["full"]) == 6
+    assert out["features"] == 24
+
+
+def test_the_dictionary_figures_state_the_comparison_s_own_numbers(tmp_path):
+    """The mean and matched share each dictionary panel states are the
+    pair's ``assigned_mean`` and ``assigned_matched`` in the comparison file,
+    worked out from every feature."""
+    pytest.importorskip("matplotlib")
+    from stitch.compare import detail
+    from stitch.plots import match_summary
+    a = write_run(tmp_path / "a", unit(16, 40, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 40, seed=1))
+    record = compare_runs(a, b, close=0.3)
+    stated = match_summary(detail(a, b, side="decoder")["full"], close=0.3)
+    # The comparison takes both in single precision, so they agree to that.
+    assert stated["mean"] == pytest.approx(record["assigned_mean"], abs=1e-6)
+    assert stated["matched"] == pytest.approx(record["assigned_matched"], abs=1e-6)
+    assert stated["paired"] == 40 and stated["unpaired"] == 0
+
+
 def test_detail_scores_a_dictionary_against_itself_at_one(tmp_path):
     from stitch.compare import detail
     weight = unit(16, 20, seed=0)
@@ -1596,6 +1652,18 @@ def test_the_detail_comes_out_of_the_matrix():
     assert out["features"] == 20
 
 
+def test_the_firing_detail_carries_every_feature_and_an_even_sample():
+    from stitch.compare import detail_from_scores
+    scores = torch.rand(30, 30, generator=torch.Generator().manual_seed(0))
+    rows = torch.arange(30)
+    columns = torch.randperm(30, generator=torch.Generator().manual_seed(1))
+    rates = torch.rand(30)
+    out = detail_from_scores(scores, rows, columns, rates, rates, squares=7)
+    assert torch.equal(torch.tensor(out["full"]), scores[rows, columns])
+    taken = torch.linspace(0, 29, 7).round().long().tolist()
+    assert out["squares"] == [out["full"][index] for index in taken]
+
+
 def test_the_detail_block_carries_the_pairing_on_its_diagonal():
     """What the matrix figure relies on, for the firing reading as for the
     weight one."""
@@ -1618,7 +1686,7 @@ def test_the_detail_is_asked_for_rather_than_always_built(tmp_path):
     kept = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640,
                           null=False, keep_detail=True)
     assert "firing_detail" not in plain
-    assert set(kept["firing_detail"]) == {"squares", "pairs", "block", "features"}
+    assert set(kept["firing_detail"]) == {"full", "squares", "pairs", "block", "features"}
 
 
 def test_the_pairing_is_not_left_in_the_record(tmp_path):
@@ -1784,3 +1852,620 @@ def test_two_objectives_sharing_a_name_stay_apart():
     summary = summarise(records)
     assert len(summary["within"]) == 2
     assert all("case1-main-x16-topk (" in name for name in summary["within"])
+
+# ----------------------------------------------------------------------
+# soft matching
+#
+# The soft matching score of Khosla and Williams: the best weighted total over
+# transport plans that give every feature on each side the same share, solved
+# exactly. Checked against an independent linear program solver, against the
+# one-to-one pairing where the two must agree, and against cases whose answer
+# is known by construction.
+# ----------------------------------------------------------------------
+
+def linear_program_score(scores):
+    """The same optimum from a general linear program solver, built directly
+    from the definition: a different solver reaching the same number."""
+    import numpy as np
+    from scipy.optimize import linprog
+    matrix = scores.double().numpy()
+    rows, columns = matrix.shape
+    equalities, targets = [], []
+    for row in range(rows):
+        line = np.zeros((rows, columns))
+        line[row, :] = 1
+        equalities.append(line.ravel())
+        targets.append(1 / rows)
+    for column in range(columns):
+        line = np.zeros((rows, columns))
+        line[:, column] = 1
+        equalities.append(line.ravel())
+        targets.append(1 / columns)
+    # Held to tolerances far tighter than its defaults, so it pins the optimum
+    # to the precision the comparison below asks for.
+    solved = linprog(-matrix.ravel(), A_eq=np.array(equalities), b_eq=targets,
+                     bounds=(0, None), method="highs",
+                     options={"primal_feasibility_tolerance": 1e-10,
+                              "dual_feasibility_tolerance": 1e-10})
+    assert solved.success
+    return -solved.fun
+
+
+def test_the_soft_matching_score_is_the_linear_program_optimum():
+    """Both solvers are handed the same matrix, so they agree to 1e-9."""
+    from stitch.compare import scores_soft_similarity
+    for features_a, features_b, seed in ((12, 12, 0), (12, 9, 1), (7, 11, 2)):
+        scores = unit(6, features_a, seed=seed).T @ unit(6, features_b, seed=seed + 10)
+        assert scores_soft_similarity(scores)["soft_mean"] == pytest.approx(
+            linear_program_score(scores), abs=1e-9)
+
+
+def test_the_soft_plan_gives_every_feature_its_share():
+    from stitch.compare import soft_plan
+    scores = unit(6, 12, seed=0).T @ unit(6, 9, seed=1)
+    rows, columns, weights = soft_plan(scores)
+    out_a = torch.zeros(12, dtype=torch.float64).index_add_(0, rows, weights)
+    out_b = torch.zeros(9, dtype=torch.float64).index_add_(0, columns, weights)
+    assert torch.allclose(out_a, torch.full((12,), 1 / 12, dtype=torch.float64))
+    assert torch.allclose(out_b, torch.full((9,), 1 / 9, dtype=torch.float64))
+    assert bool((weights > 0).all())
+
+
+def test_soft_matching_equals_the_one_to_one_pairing_at_equal_sizes():
+    """Equal sizes: the best plan is a one-to-one pairing, so the score is
+    the one-to-one pairing's mean. Not special-cased; the program finds it.
+    Agreement to single precision, the precision the one-to-one mean is
+    taken in."""
+    from stitch.compare import assigned_similarity, soft_plan, soft_similarity
+    a, b = unit(16, 40, seed=0), unit(16, 40, seed=1)
+    assert soft_similarity(a, b)["soft_mean"] == pytest.approx(
+        assigned_similarity(a, b)["assigned_mean"], abs=1e-6)
+    rows, _, _ = soft_plan(a.T @ b)
+    assert rows.numel() == 40
+
+
+def test_soft_matching_differs_from_the_one_to_one_pairing_at_unequal_sizes():
+    """Unequal sizes: every feature of the larger side carries weight, where
+    the one-to-one pairing leaves the surplus unpaired."""
+    from stitch.compare import assigned_similarity, soft_plan, soft_similarity
+    a, b = unit(16, 40, seed=0), unit(16, 37, seed=1)
+    rows, columns, _ = soft_plan(a.T @ b)
+    assert set(rows.tolist()) == set(range(40))
+    assert set(columns.tolist()) == set(range(37))
+    assert soft_similarity(a, b)["soft_mean"] != pytest.approx(
+        assigned_similarity(a, b)["assigned_mean"], abs=1e-6)
+
+
+def test_a_dictionary_soft_matches_itself_and_its_shuffle_perfectly():
+    from stitch.compare import soft_similarity
+    a = unit(64, 32)
+    shuffled = a[:, torch.randperm(32, generator=torch.Generator().manual_seed(3))]
+    for other in (a, shuffled):
+        out = soft_similarity(a, other)
+        assert out["soft_mean"] == pytest.approx(1.0, abs=1e-6)
+        assert out["soft_matched"] == 1.0
+
+
+def test_soft_matching_is_symmetric():
+    """Solved over the matrix and over its transpose, the same numbers.
+    Building b.T @ a separately would round differently from a.T @ b, which
+    tests the matrix product and not the matching."""
+    from stitch.compare import scores_soft_similarity
+    scores = unit(16, 30, seed=0).T @ unit(16, 22, seed=1)
+    forward = scores_soft_similarity(scores)
+    backward = scores_soft_similarity(scores.T.contiguous())
+    assert forward["soft_mean"] == pytest.approx(backward["soft_mean"], abs=1e-12)
+    assert forward["soft_features"] == backward["soft_features"] == 52
+
+
+def test_soft_matching_does_not_depend_on_order():
+    """The same scores with their columns reordered. Reordering the
+    directions and rebuilding the product would round differently."""
+    from stitch.compare import scores_soft_similarity
+    scores = unit(16, 30, seed=0).T @ unit(16, 25, seed=1)
+    order = torch.randperm(25, generator=torch.Generator().manual_seed(5))
+    assert scores_soft_similarity(scores)["soft_mean"] == pytest.approx(
+        scores_soft_similarity(scores[:, order].contiguous())["soft_mean"], abs=1e-12)
+
+
+def test_soft_matching_never_beats_the_best_match():
+    """Every feature's score is a weighted average of its scores, which is
+    never above its best one."""
+    from stitch.compare import soft_similarity
+    a, b = unit(16, 30, seed=0), unit(16, 24, seed=1)
+    best = similarity(a, b)
+    assert soft_similarity(a, b)["soft_mean"] <= min(best["mean_a_to_b"],
+                                                     best["mean_b_to_a"]) + 1e-9
+
+
+def test_every_feature_score_averages_to_the_soft_matching_score():
+    """Over either side alone the per-feature scores average to the score, so
+    the distribution over both sides has the score as its mean."""
+    from stitch.compare import bin_centres, soft_similarity
+    a, b = unit(16, 30, seed=0), unit(16, 24, seed=1)
+    out = soft_similarity(a, b, keep_distribution=True)
+    centres = torch.tensor(bin_centres())
+    shape = torch.tensor(out["soft_histogram"])
+    assert float((centres * shape).sum()) == pytest.approx(out["soft_mean"], abs=0.01)
+    assert sum(out["soft_histogram"]) == pytest.approx(1.0)
+
+
+def test_a_soft_matching_that_is_not_shown_optimal_raises(monkeypatch):
+    import stitch.compare as compare
+    monkeypatch.setattr(compare, "SOFT_ITERATIONS", 1)
+    scores = unit(16, 60, seed=0).T @ unit(16, 50, seed=1)
+    with pytest.warns(UserWarning), pytest.raises(RuntimeError, match="optimality"):
+        compare.soft_plan(scores)
+
+
+def test_the_soft_plan_leaves_the_scores_alone():
+    from stitch.compare import soft_plan
+    for dtype in (torch.float32, torch.float64):
+        scores = (unit(16, 20, seed=0).T @ unit(16, 18, seed=1)).to(dtype)
+        kept = scores.clone()
+        soft_plan(scores)
+        assert torch.equal(scores, kept)
+
+
+def test_an_empty_dictionary_raises_for_soft_matching():
+    from stitch.compare import scores_soft_similarity, soft_similarity
+    with pytest.raises(ValueError, match="empty"):
+        scores_soft_similarity(torch.empty(0, 4))
+    with pytest.raises(ValueError, match="empty"):
+        soft_similarity(unit(8, 4), torch.empty(8, 0))
+
+
+def test_mismatched_widths_raise_for_soft_matching():
+    from stitch.compare import soft_similarity
+    with pytest.raises(ValueError, match="different widths"):
+        soft_similarity(unit(16, 8), unit(12, 8))
+
+
+def test_the_random_floor_carries_soft_matching_when_asked():
+    out = random_baseline(32, 40, trials=2, soft=True, keep_distribution=True)
+    assert 0.0 < out["soft_mean"] < out["mean"]
+    assert sum(out["soft_histogram"]) == pytest.approx(1.0)
+    assert not any(key.startswith("soft_") for key in random_baseline(32, 40, trials=1))
+
+
+def test_the_soft_floor_leaves_every_other_floor_number_alone():
+    plain = random_baseline(32, 40, trials=2, assign=True, keep_distribution=True)
+    soft = random_baseline(32, 40, trials=2, assign=True, keep_distribution=True,
+                           soft=True)
+    for key, value in plain.items():
+        assert soft[key] == value
+
+
+def test_the_soft_floor_at_equal_sizes_is_the_one_to_one_floor():
+    out = random_baseline(32, 40, trials=2, assign=True, soft=True)
+    assert out["soft_mean"] == pytest.approx(out["assigned_mean"], abs=1e-6)
+
+
+def test_a_comparison_soft_matches_both_sides_when_asked(tmp_path):
+    from stitch.compare import soft_similarity
+    decoder_a, decoder_b = unit(16, 32, seed=0), unit(16, 32, seed=1)
+    encoder_a, encoder_b = unit(16, 32, seed=2), unit(16, 32, seed=3)
+    a = write_run(tmp_path / "case1-main-x16-topk-s0-aaaaaa", decoder_a,
+                  encoder=encoder_a.T.clone())
+    b = write_run(tmp_path / "case1-main-x16-topk-s1-bbbbbb", decoder_b,
+                  encoder=encoder_b.T.clone())
+    record = compare_runs(a, b, soft=True)
+    # Loading normalises the directions again in single precision, so the two
+    # agree to that precision.
+    assert record["soft_mean"] == pytest.approx(
+        soft_similarity(decoder_a, decoder_b)["soft_mean"], abs=1e-6)
+    assert record["encoder_soft_mean"] == pytest.approx(
+        soft_similarity(encoder_a, encoder_b)["soft_mean"], abs=1e-6)
+    assert not any("soft" in key for key in compare_runs(a, b))
+
+
+def test_soft_matching_drops_dead_features_first(tmp_path):
+    """The weight readings compare live features only, so a run with dead
+    features is soft matched at the live size, which is then unequal."""
+    silence = torch.zeros(32, dtype=torch.long)
+    silence[:4] = 10 ** 9
+    a = write_run(tmp_path / "case1-main-x16-topk-s0-aaaaaa", unit(16, 32, seed=0),
+                  silence=silence)
+    b = write_run(tmp_path / "case1-main-x16-topk-s1-bbbbbb", unit(16, 32, seed=1))
+    record = compare_runs(a, b, soft=True)
+    assert record["soft_features"] == record["a_kept"] + record["b_kept"]
+    assert record["a_kept"] < record["b_kept"]
+
+
+def test_the_soft_distributions_are_not_written_out(tmp_path):
+    import json
+    a = write_run(tmp_path / "case1-main-x16-topk-s0-aaaaaa", unit(16, 32, seed=0))
+    b = write_run(tmp_path / "case1-main-x16-topk-s1-bbbbbb", unit(16, 32, seed=1))
+    records = [compare_runs(a, b, keep_distribution=True, soft=True)]
+    out = tmp_path / "comparison.json"
+    write_comparison(records, summarise(records), out)
+    written = json.loads(out.read_text())["pairs"][0]
+    assert "soft_histogram" not in written and "encoder_soft_histogram" not in written
+    assert "soft_mean" in written and "encoder_soft_mean" in written
+
+
+def test_a_firing_comparison_soft_matches_the_correlations_and_the_floor(tmp_path):
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    b = runnable(tmp_path / "b", seed=1)
+    record = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640,
+                            soft=True)
+    for key in ("firing_soft_mean", "firing_null_soft_mean"):
+        assert key in record
+    # Both coders keep every feature on the firing reading, so the sizes are
+    # equal and the score is the one-to-one pairing's.
+    assert record["firing_soft_mean"] == pytest.approx(
+        record["firing_assigned_mean"], abs=1e-6)
+    assert record["firing_null_soft_mean"] == pytest.approx(
+        record["firing_null_assigned_mean"], abs=1e-6)
+    plain = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640)
+    assert not any("soft" in key for key in plain)
+
+
+def test_a_coder_soft_matches_its_own_copy_perfectly_on_firing(tmp_path):
+    import shutil
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    shutil.copytree(a, tmp_path / "b")
+    record = compare_firing(a, tmp_path / "b", activation_stream(), "A@add_12",
+                            tokens=640, null=False, soft=True)
+    assert record["firing_soft_mean"] == pytest.approx(
+        record["firing_assigned_mean"], abs=1e-6)
+
+
+# ----------------------------------------------------------------------
+# linear CKA
+# ----------------------------------------------------------------------
+
+def song_reference(x, y):
+    """Song et al.'s unbiased HSIC, written out from the paper in double
+    precision, independent of the library."""
+    x, y = x.to(torch.float64), y.to(torch.float64)
+    m = x.shape[0]
+    k, l = x @ x.T, y @ y.T
+    k.fill_diagonal_(0)
+    l.fill_diagonal_(0)
+    one = torch.ones(m, dtype=torch.float64)
+    return float((torch.trace(k @ l)
+                  + (one @ k @ one) * (one @ l @ one) / ((m - 1) * (m - 2))
+                  - 2 / (m - 2) * (one @ k @ l @ one)) / (m * (m - 3)))
+
+
+def sparse_codes(tokens, features, active, seed, shared=None, noise=0.7):
+    """Codes shaped like a TopK coder's: a few non-negative features per token.
+    Given ``shared``, a second dictionary's codes that partly track the first."""
+    generator = torch.Generator().manual_seed(seed)
+    pre = torch.randn(tokens, features, generator=generator, dtype=torch.float64)
+    if shared is not None:
+        pre = shared + noise * pre
+    values, chosen = pre.topk(active, dim=1)
+    codes = torch.zeros(tokens, features, dtype=torch.float64)
+    codes.scatter_(1, chosen, values.clamp_min(0) * 3)
+    return codes, pre
+
+
+class Permuted(torch.nn.Module):
+    """Another coder's codes with the features in a different order."""
+
+    def __init__(self, inner, order):
+        super().__init__()
+        self.inner, self.order = inner, order
+        self.d_latent, self.d_in = inner.d_latent, inner.d_in
+
+    def encode(self, x):
+        return self.inner.encode(x)[:, self.order]
+
+
+class Silent(torch.nn.Module):
+    """A coder that never fires."""
+
+    def __init__(self, features=16, width=8):
+        super().__init__()
+        self.d_latent, self.d_in = features, width
+
+    def encode(self, x):
+        return torch.zeros(x.shape[0], self.d_latent)
+
+
+def test_song_hsic_is_song_s_formula_exactly():
+    """Small integer codes keep every single-precision product exact, so the
+    library's estimate must equal the formula written out from the paper."""
+    from stitch.compare import song_hsic
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(0, 4, (40, 12), generator=generator).to(torch.float64)
+    y = torch.randint(0, 4, (40, 9), generator=generator).to(torch.float64)
+    assert float(song_hsic(x, y)) == pytest.approx(song_reference(x, y), rel=1e-12)
+    assert float(song_hsic(x, x)) == pytest.approx(song_reference(x, x), rel=1e-12)
+
+
+def test_song_hsic_keeps_double_precision_on_sparse_codes():
+    """Products in single precision, sums in double: the estimate agrees with
+    one computed wholly in double to far beyond any difference that matters."""
+    from stitch.compare import song_hsic
+    a, shared = sparse_codes(512, 256, 4, seed=0)
+    b, _ = sparse_codes(512, 256, 4, seed=1, shared=shared)
+    assert float(song_hsic(a, b)) == pytest.approx(song_reference(a, b), rel=1e-6)
+
+
+def test_song_cka_does_not_depend_on_the_number_of_tokens():
+    """Unbiased in the tokens: the same two dictionaries give the same CKA
+    from few tokens or many, where the plain estimate drifts."""
+    from stitch.compare import song_hsic
+    values = []
+    for tokens in (256, 2048):
+        a, shared = sparse_codes(tokens, 256, 4, seed=0)
+        b, _ = sparse_codes(tokens, 256, 4, seed=1, shared=shared)
+        values.append(float(song_hsic(a, b)
+                            / (song_hsic(a, a) * song_hsic(b, b)).sqrt()))
+    assert values[0] == pytest.approx(values[1], abs=0.02)
+
+
+def test_a_coder_has_cka_one_with_itself():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, cka=True)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_cka_does_not_depend_on_the_order_of_the_features():
+    """Nothing fixes the order of a dictionary, and CKA pairs nothing, so
+    reordering one side's features leaves it where it was."""
+    from stitch.compare import firing_correlation
+    order = torch.randperm(16, generator=torch.Generator().manual_seed(0))
+    plain = firing_correlation(Fires(), Fires(rule=3), activation_stream(),
+                               "A@add_12", tokens=640, cka=True)["cka"]
+    reordered = firing_correlation(Fires(), Permuted(Fires(rule=3), order),
+                                   activation_stream(), "A@add_12", tokens=640,
+                                   cka=True)["cka"]
+    assert reordered == pytest.approx(plain, abs=1e-9)
+    itself = firing_correlation(Fires(), Permuted(Fires(), order),
+                                activation_stream(), "A@add_12", tokens=640,
+                                cka=True)["cka"]
+    assert itself == pytest.approx(1.0, abs=1e-9)
+
+
+def test_cka_is_the_library_estimate_summed_over_pieces():
+    """The library's streaming CKA: one estimate per piece, summed, then the
+    ratio. Rebuilt here from the same codes cut the same way."""
+    from stitch.compare import firing_correlation, song_hsic
+    a, b = Fires(), Fires(rule=5)
+    out = firing_correlation(a, b, activation_stream(batches=4, size=64),
+                             "A@add_12", tokens=None, cka=True, cka_chunk=24)
+    sums = torch.zeros(3, dtype=torch.float64)
+    for batch in activation_stream(batches=4, size=64):
+        codes_a, codes_b = a.encode(batch["A@add_12"]), b.encode(batch["A@add_12"])
+        for start in range(0, 64, 24):
+            piece_a, piece_b = codes_a[start:start + 24], codes_b[start:start + 24]
+            sums += torch.stack([song_hsic(piece_a, piece_a),
+                                 song_hsic(piece_b, piece_b),
+                                 song_hsic(piece_a, piece_b)])
+    assert out["cka"] == pytest.approx(float(sums[2] / (sums[0] * sums[1]).sqrt()),
+                                       rel=1e-12)
+
+
+def test_a_piece_too_small_for_the_estimator_is_skipped():
+    """Song's estimator divides by the token count less three. A batch of 66
+    cut into pieces of 32 leaves a piece of 2, which is left out."""
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(size=66),
+                             "A@add_12", tokens=None, cka=True, cka_chunk=32)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_the_cka_floor_falls_when_the_correspondence_is_destroyed():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, null=True, cka=True)
+    assert out["cka"] == pytest.approx(1.0, abs=1e-12)
+    assert abs(out["cka_null"]) < 0.2
+
+
+def test_cka_is_measured_only_when_asked_for():
+    from stitch.compare import firing_correlation
+    out = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                             tokens=640, null=True, cka=True)
+    assert {"cka", "cka_null"} <= set(out)
+    alone = firing_correlation(Fires(), Fires(), activation_stream(), "A@add_12",
+                               tokens=640, null=False, cka=True)
+    assert "cka" in alone and "cka_null" not in alone
+
+
+def test_cka_refuses_a_coder_that_never_fires():
+    from stitch.compare import firing_correlation
+    with pytest.raises(ValueError, match="normalise CKA"):
+        firing_correlation(Fires(), Silent(), activation_stream(), "A@add_12",
+                           tokens=640, cka=True)
+
+
+def test_a_firing_comparison_records_cka_and_its_floor(tmp_path):
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    b = runnable(tmp_path / "b", seed=1)
+    record = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640,
+                            cka=True)
+    assert -1.0 <= record["firing_cka"] <= 1.0
+    assert "firing_null_cka" in record
+    plain = compare_firing(a, b, activation_stream(), "A@add_12", tokens=640)
+    assert not any("cka" in key for key in plain)
+
+
+def test_a_coder_has_cka_one_with_its_own_copy(tmp_path):
+    import shutil
+    from stitch.compare import compare_firing
+    a = runnable(tmp_path / "a", seed=0)
+    shutil.copytree(a, tmp_path / "b")
+    record = compare_firing(a, tmp_path / "b", activation_stream(), "A@add_12",
+                            tokens=640, null=False, cka=True)
+    assert record["firing_cka"] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_every_pair_s_value_is_kept_by_kind():
+    from stitch.compare import pair_values
+
+    def valued(a, b, value):
+        record = banded(a, b, [0.0])
+        record["firing_cka"] = value
+        return record
+
+    records = [valued("case1-main-x16-topk-s0-a", "case1-main-x16-topk-s1-b", 0.8),
+               valued("case1-main-x16-topk-s0-a", "case1-main-x16-topk-s2-c", 0.7),
+               valued("case2-main-x16-topk-s0-d", "case2-main-x16-topk-s1-e", 0.6),
+               valued("case1-main-x16-topk-s0-a", "case2-main-x16-topk-s0-d", 0.4),
+               banded("case1-main-x16-topk-s1-b", "case2-main-x16-topk-s1-e", [0.0])]
+    assert pair_values(records, "firing_cka") == {
+        "across": [0.4], "case1-main-x16-topk": [0.8, 0.7],
+        "case2-main-x16-topk": [0.6]}
+
+
+def test_cka_reaches_the_summary_as_its_own_chain():
+    from stitch.compare import summarise
+    records = [{"a": "case1-main-x16-topk-s0-a", "b": "case1-main-x16-topk-s1-b",
+                "firing_cka": 0.8},
+               {"a": "case1-main-x16-topk-s0-a", "b": "case2-main-x16-topk-s0-c",
+                "firing_cka": 0.5}]
+    chain = summarise(records, {"mean": 0.1}, key="firing_cka",
+                      shape_key="firing_cka_histogram")
+    assert chain["across"]["mean"] == pytest.approx(0.5)
+    assert chain["within"]["case1-main-x16-topk"]["position"] == pytest.approx(
+        (0.5 - 0.1) / (0.8 - 0.1))
+
+
+# ----------------------------------------------------------------------
+# where the figures go
+# ----------------------------------------------------------------------
+
+def compare_script():
+    """``scripts/compare.py``, loaded as a module."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "compare.py"
+    spec = importlib.util.spec_from_file_location("compare_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def summary_for_figures(firing: bool = True) -> tuple[dict, list[dict]]:
+    """A summary with every chain the figures read, built the way the script
+    builds it, from records of two objectives with two seeds each."""
+    from stitch.compare import histogram, summarise
+
+    def spread(centre):
+        return histogram(torch.linspace(centre - 0.2, centre + 0.2, 200))
+
+    families = ["", "encoder_", "assigned_", "encoder_assigned_", "soft_",
+                "encoder_soft_"]
+    if firing:
+        families += ["firing_", "firing_assigned_", "firing_soft_"]
+    names = {"c1": ["case1-main-x16-topk-s0-a", "case1-main-x16-topk-s1-b"],
+             "c2": ["case2-main-x16-topk-s0-c", "case2-main-x16-topk-s1-d"]}
+    pairs = [(names["c1"][0], names["c1"][1], 0.7), (names["c2"][0], names["c2"][1], 0.6)]
+    pairs += [(a, b, 0.4) for a in names["c1"] for b in names["c2"]]
+
+    records = []
+    for a, b, centre in pairs:
+        record = {"a": a, "b": b}
+        for family in families:
+            record[f"{family}mean"] = centre
+            record[f"{family}histogram"] = spread(centre)
+        if firing:
+            record["firing_along_weights"] = centre - 0.1
+            record["firing_along_weights_histogram"] = spread(centre - 0.1)
+            record["firing_cka"] = centre + 0.2
+            record["firing_null_cka"] = 0.0
+        records.append(record)
+
+    floor = {"mean": 0.1, "histogram": spread(0.1)}
+    summary = summarise(records, floor)
+    for name, key in [("encoder", "encoder_"), ("assigned", "assigned_"),
+                      ("encoder_assigned", "encoder_assigned_"), ("soft", "soft_"),
+                      ("encoder_soft", "encoder_soft_")]:
+        summary[name] = summarise(records, floor, key=f"{key}mean",
+                                  shape_key=f"{key}histogram")
+    if firing:
+        for name, key in [("firing", "firing_"), ("firing_assigned", "firing_assigned_"),
+                          ("firing_soft", "firing_soft_")]:
+            summary[name] = summarise(records, floor, key=f"{key}mean",
+                                      shape_key=f"{key}histogram")
+        summary["firing_along_weights"] = summarise(
+            records, None, key="firing_along_weights",
+            shape_key="firing_along_weights_histogram")
+        summary["firing_cka"] = summarise(records, {"mean": 0.0}, key="firing_cka",
+                                          shape_key="firing_cka_histogram")
+    return summary, records
+
+
+def drawn(directory: Path) -> set[str]:
+    return {str(path.relative_to(directory)) for path in directory.rglob("*.png")}
+
+
+CHAIN = {"summary.png", "distributions.png", "position.png", "shares.png"}
+
+
+def test_the_figures_are_organised_by_way_of_comparing_and_reading(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, "block 12")
+
+    expected = set()
+    for mechanism in ("best_match", "one_to_one", "soft_matching"):
+        for reading in ("encoder", "firing"):
+            expected |= {f"{mechanism}/{reading}/{name}" for name in CHAIN}
+    expected |= {"one_to_one/firing_along_encoder_pairing/distributions.png",
+                 "linear_cka/firing/position.png", "linear_cka/firing/pairs.png"}
+    assert drawn(tmp_path) == expected
+
+
+def test_the_decoder_is_drawn_only_when_asked_for(tmp_path):
+    """Between the two objectives only the encoder means anything, so the
+    decoder appears only under --reading decoder, in place of the encoder."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path / "encoder", summary, records, [], "encoder", True, 0.9, None)
+    script._figures(tmp_path / "decoder", summary, records, [], "decoder", True, 0.9, None)
+    assert not any("decoder" in name for name in drawn(tmp_path / "encoder"))
+    assert not any(name.split("/")[1] == "encoder" for name in drawn(tmp_path / "decoder"))
+    assert {f"best_match/decoder/{name}" for name in CHAIN} <= drawn(tmp_path / "decoder")
+
+
+def test_each_weight_folder_draws_its_own_chain(tmp_path):
+    """Best match, one-to-one and soft matching each draw from their own
+    numbers: the reading picks the chain, the folder names it."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, _ = summary_for_figures()
+    assert script._weights(summary, "encoder", "best") is summary["encoder"]
+    assert script._weights(summary, "encoder", "assigned") is summary["encoder_assigned"]
+    assert script._weights(summary, "encoder", "soft") is summary["encoder_soft"]
+    assert script._weights(summary, "decoder", "best") is summary
+    assert script._weights(summary, "decoder", "assigned") is summary["assigned"]
+    assert script._weights(summary, "decoder", "soft") is summary["soft"]
+
+
+def test_without_the_firing_there_are_no_firing_folders(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures(firing=False)
+    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, None)
+    names = drawn(tmp_path)
+    assert names and not any("firing" in name or "linear_cka" in name for name in names)
+
+
+def test_without_a_pairing_there_is_no_one_to_one_folder(tmp_path):
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, records = summary_for_figures()
+    script._figures(tmp_path, summary, records, [], "encoder", False, 0.9, None)
+    assert not any(name.startswith("one_to_one/") for name in drawn(tmp_path))
+    assert {f"best_match/encoder/{name}" for name in CHAIN} <= drawn(tmp_path)
+
+
+def test_a_chain_with_no_floor_draws_only_its_distributions(tmp_path):
+    """The reading along the encoder pairing has no floor of its own, so the
+    figures that place across between a floor and a ceiling are left out."""
+    pytest.importorskip("matplotlib")
+    script = compare_script()
+    summary, _ = summary_for_figures()
+    script._draw_chain(tmp_path, summary["firing_along_weights"], None, 0.9, None)
+    assert drawn(tmp_path) == {"distributions.png"}

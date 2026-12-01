@@ -23,8 +23,8 @@ The measure is one-sided and the two sides differ, so both are reported. A
 small dictionary contained inside a large one scores high read one way and low
 read the other.
 
-Two ways of pairing features
-----------------------------
+Three ways of pairing features
+------------------------------
 
 Taking each feature's closest counterpart lets several features in one
 dictionary all name the same feature in the other. A dictionary that collapsed
@@ -41,6 +41,24 @@ Both are reported, because the gap between them is itself a reading: it is how
 much of the best-match score came from features crowding onto the same
 counterpart. They coincide exactly when the best matches already happen to form
 a one-to-one pairing.
+
+Soft matching is the third. Every feature carries the same total weight, and
+the weight is moved between the two dictionaries so that the weighted total
+similarity is as large as it can be, solved exactly. The weight may divide, so
+a feature can be paired with more than one counterpart. When the two
+dictionaries are the same size the best plan is a one-to-one pairing and the
+score equals the one-to-one pairing's; when they differ it accounts for every
+feature on both sides, where the one-to-one pairing leaves the surplus of the
+larger one unpaired.
+
+CKA
+---
+
+Every reading above pairs features. Linear CKA pairs nothing: it compares the
+two coders' codes over the same tokens as whole representations, and is
+unchanged by any rotation of either one, so it says how alike the two
+representations are without asking which feature is which. It needs shared
+inputs, so it exists only on the firing reading.
 
 Firing frequency
 ----------------
@@ -533,9 +551,157 @@ def assigned_similarity(a: Tensor, b: Tensor, close: float = 0.9,
     return out
 
 
+# ----------------------------------------------------------------------
+# soft matching
+#
+# The soft matching score of Khosla and Williams (2024), "Soft Matching
+# Distance: A Metric on Neural Representations That Captures Single-Neuron
+# Tuning", which Longon, Klindt and Khosla (2025) use as soft-matching
+# correlation. For a score matrix S between features_a and features_b
+# features:
+#
+#     max over P of  sum_ij P_ij S_ij
+#     subject to     P_ij >= 0,
+#                    every row of P sums to 1 / features_a,
+#                    every column of P sums to 1 / features_b.
+#
+# An exact linear program, the optimal transport problem between two sets of
+# equally weighted points, with no regularisation and no temperature. Solved by
+# the network simplex, the solver the paper uses, from the POT library.
+#
+# At equal sizes the feasible plans are the doubly stochastic matrices scaled
+# by 1 / features, whose corners are the one-to-one pairings, so the optimum is
+# a one-to-one pairing and the score is the one-to-one pairing's mean. At
+# unequal sizes it is a different number, and the one-to-one pairing cannot
+# produce it. Nothing here treats the two cases differently: the same program
+# is solved either way.
+#
+# The paper defines it on activations, as correlations between units. The
+# firing reading is that. On the encoder and decoder directions it is the same
+# program over cosines, applied the way the one-to-one pairing is applied.
+# ----------------------------------------------------------------------
+
+#: The cap on network simplex iterations. Far above what a solve at these sizes
+#: takes; a solve that reaches it has not been shown optimal, and raises.
+SOFT_ITERATIONS = 10 ** 12
+
+
+def soft_plan(scores: Tensor):
+    """The optimal transport plan between the two sets of features.
+
+    Args:
+        scores: ``(features_a, features_b)``, the similarity of every pair.
+
+    Returns:
+        ``(rows, columns, weights)``, the entries of the plan that are not
+        zero. An optimal plan from the network simplex is a corner of the
+        feasible set, so it has at most ``features_a + features_b - 1`` of
+        them, and nothing else about the plan needs keeping.
+
+    Raises:
+        ValueError: if either side is empty.
+        RuntimeError: if the solver does not report the plan optimal.
+    """
+    if scores.numel() == 0:
+        raise ValueError("an empty dictionary cannot be compared")
+
+    import numpy as np
+    import ot
+
+    features_a, features_b = scores.shape
+    # The solver minimises, so it is handed the negated similarities, in the
+    # double precision it requires. Always a copy, so negating it in place
+    # never touches the scores, and copied once and not twice, which matters at
+    # twelve thousand features by twelve thousand.
+    cost = np.ascontiguousarray(scores.to(torch.float64, copy=True).neg_().numpy())
+    plan, info = ot.emd(np.full(features_a, 1.0 / features_a),
+                        np.full(features_b, 1.0 / features_b),
+                        cost, numItermax=SOFT_ITERATIONS, log=True)
+    del cost
+    if info["result_code"] != 1:
+        raise RuntimeError(f"the soft matching was not solved to optimality: "
+                           f"{info['warning']}")
+
+    rows, columns = np.nonzero(plan)
+    weights = plan[rows, columns]
+    return (torch.as_tensor(rows), torch.as_tensor(columns),
+            torch.as_tensor(weights, dtype=torch.float64))
+
+
+def scores_soft_similarity(scores: Tensor, close: float = 0.9,
+                           keep_distribution: bool = False) -> dict:
+    """Soft matching, read off a matrix that is already built.
+
+    Every feature's own score is the average similarity to its partners,
+    weighted by the share of its weight each one received. Its mean over either
+    dictionary is the soft matching score, so the distribution is taken over
+    both sides at once, every feature counted once.
+
+    Args:
+        scores: ``(features_a, features_b)``.
+        close: the score above which a feature counts as matched.
+        keep_distribution: also return the shape of the per-feature scores.
+
+    Returns:
+        ``soft_mean``, the soft matching score; ``soft_median`` and
+        ``soft_matched`` over the per-feature scores of both sides;
+        ``soft_features``, how many features that is; and ``soft_histogram``
+        when asked for.
+    """
+    rows, columns, weights = soft_plan(scores)
+    features_a, features_b = scores.shape
+
+    paired = scores[rows, columns].double()
+    score = float((weights * paired).sum())
+
+    # Each feature's weights sum to its share, 1 / features_a or 1 / features_b,
+    # so dividing by the share is multiplying by the size.
+    own_a = torch.zeros(features_a, dtype=torch.float64).index_add_(
+        0, rows, weights * paired) * features_a
+    own_b = torch.zeros(features_b, dtype=torch.float64).index_add_(
+        0, columns, weights * paired) * features_b
+    each = torch.cat([own_a, own_b])
+
+    out = {
+        "soft_mean": score,
+        "soft_median": float(each.median()),
+        "soft_matched": float((each >= close).double().mean()),
+        "soft_features": int(each.numel()),
+    }
+    if keep_distribution:
+        out["soft_histogram"] = histogram(each.float())
+    return out
+
+
+def soft_similarity(a: Tensor, b: Tensor, close: float = 0.9,
+                    keep_distribution: bool = False) -> dict:
+    """Soft matching between two dictionaries of directions.
+
+    The cosines are built the way the one-to-one pairing builds them, so the
+    two readings are solved over the same matrix.
+
+    Args:
+        a: ``(width, features_a)``, unit columns.
+        b: ``(width, features_b)``, unit columns.
+        close: cosine above which a feature counts as matched.
+        keep_distribution: also return the shape of the per-feature scores.
+
+    Returns:
+        The fields of :func:`scores_soft_similarity`.
+
+    Raises:
+        ValueError: if the two are not in the same space, or either is empty.
+    """
+    if a.shape[0] != b.shape[0]:
+        raise ValueError(f"different widths, {a.shape[0]} and {b.shape[0]}")
+    if a.shape[1] == 0 or b.shape[1] == 0:
+        raise ValueError("an empty dictionary cannot be compared")
+    return scores_soft_similarity(a.T @ b, close, keep_distribution)
+
+
 def random_baseline(width: int, features: int, trials: int = 3,
                     seed: int = 0, keep_distribution: bool = False,
-                    assign: bool = False) -> dict:
+                    assign: bool = False, soft: bool = False) -> dict:
     """The same measure on dictionaries that learned nothing.
 
     Two sets of random unit directions still match better than zero, and the
@@ -558,15 +724,19 @@ def random_baseline(width: int, features: int, trials: int = 3,
             one-to-one reading has to be read against. Off by default because
             it is the slow half: a pairing at the sizes used here takes minutes
             per trial where the best match takes seconds.
+        soft: also measure the floor under soft matching, which the soft
+            reading has to be read against. Off by default, for the same
+            reason.
 
     Returns:
         The same fields ``similarity`` returns, averaged over the trials, and
-        the ``assigned_`` fields alongside when asked for.
+        the ``assigned_`` and ``soft_`` fields alongside when asked for.
     """
     generator = torch.Generator().manual_seed(seed)
     totals: dict[str, float] = {}
     shape = [0.0] * BINS
     assigned_shape = [0.0] * BINS
+    soft_shape = [0.0] * BINS
 
     for _ in range(trials):
         a = torch.randn(width, features, generator=generator)
@@ -576,11 +746,16 @@ def random_baseline(width: int, features: int, trials: int = 3,
         scores = similarity(a, b, keep_distribution=keep_distribution)
         if assign:
             scores.update(assigned_similarity(a, b, keep_distribution=keep_distribution))
+        if soft:
+            scores.update(soft_similarity(a, b, keep_distribution=keep_distribution))
         if keep_distribution:
             shape = [held + new for held, new in zip(shape, scores.pop("histogram"))]
             if assign:
                 assigned_shape = [held + new for held, new
                                   in zip(assigned_shape, scores.pop("assigned_histogram"))]
+            if soft:
+                soft_shape = [held + new for held, new
+                              in zip(soft_shape, scores.pop("soft_histogram"))]
         for key, value in scores.items():
             totals[key] = totals.get(key, 0.0) + value
 
@@ -589,6 +764,8 @@ def random_baseline(width: int, features: int, trials: int = 3,
         out["histogram"] = [value / trials for value in shape]
         if assign:
             out["assigned_histogram"] = [value / trials for value in assigned_shape]
+        if soft:
+            out["soft_histogram"] = [value / trials for value in soft_shape]
     return out
 
 
@@ -635,7 +812,7 @@ def from_grids(paths: list[Path], run_root: Path) -> list[Path]:
 def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
                  drop_dead: bool = True, keep_distribution: bool = False,
                  assign: bool = True, bands: int = 4,
-                 with_pairing: bool = False) -> dict:
+                 with_pairing: bool = False, soft: bool = False) -> dict:
     """Two runs, read from disk and compared on both sides of the coder.
 
     The decoder reading is the one the unprefixed fields carry, and it is the
@@ -673,11 +850,14 @@ def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
             ``encoder_assigned_rows`` and ``encoder_assigned_columns``. Only
             the encoder's, since it is the only side comparable across the two
             objectives and so the only one worth asking a second reading about.
+        soft: also soft match the dictionaries, under ``soft_`` names, on both
+            sides. Off by default: each solve is an exact linear program over
+            the whole matrix, the slowest step here.
 
     Returns:
         The similarity fields for the decoder, the same fields prefixed
-        ``encoder_``, the ``assigned_`` fields for both readings when asked
-        for, and what was loaded from each run.
+        ``encoder_``, the ``assigned_`` and ``soft_`` fields for both readings
+        when asked for, and what was loaded from each run.
     """
     sides_a = load_sides(path_a, drop_dead)
     sides_b = load_sides(path_b, drop_dead)
@@ -704,6 +884,12 @@ def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
         for key, value in assigned_similarity(encoder_a, encoder_b, close,
                                               keep_distribution, frequencies,
                                               bands, with_pairing).items():
+            record[f"encoder_{key}"] = value
+
+    if soft:
+        record.update(soft_similarity(a, b, close, keep_distribution))
+        for key, value in soft_similarity(encoder_a, encoder_b, close,
+                                          keep_distribution).items():
             record[f"encoder_{key}"] = value
 
     record.update({
@@ -920,6 +1106,8 @@ DROPPED = (
     "firing_null_histogram", "firing_null_assigned_histogram",
     "firing_along_weights_histogram",
     "firing_assigned_rows", "firing_assigned_columns", "firing_detail",
+    "soft_histogram", "encoder_soft_histogram",
+    "firing_soft_histogram", "firing_null_soft_histogram",
 )
 
 
@@ -956,9 +1144,10 @@ def write_comparison(records: list[dict], summary: dict, path: Path) -> None:
 # their deletion.
 # ----------------------------------------------------------------------
 
-#: How many features the one-square-per-feature figure draws. Enough to read as
-#: a dictionary rather than a sample, few enough that a square is still a
-#: square on a slide.
+#: How many features the sampled one-square-per-feature figure draws, spread
+#: evenly across the whole dictionary. Enough to read as a dictionary, few
+#: enough that a square is still a square on a slide. The full figure draws
+#: every feature.
 SQUARES = 640
 
 #: How many pairs the ribbon figure draws. A line per feature would be a solid
@@ -1005,6 +1194,28 @@ def _ranks(frequencies: Tensor | None, count: int) -> Tensor:
     return place / span
 
 
+def _per_feature(rows: Tensor, paired: Tensor, count: int) -> Tensor:
+    """Every feature's matched score, in the dictionary's own order.
+
+    A feature the pairing left without a counterpart, which only happens when
+    the other dictionary is smaller, gets NaN, so it is drawn as having no
+    partner and never as a score.
+    """
+    out = torch.full((count,), float("nan"))
+    out[rows] = paired.float()
+    return out
+
+
+def _spread(count: int, wanted: int) -> Tensor:
+    """``wanted`` indices spread evenly over ``count``, first and last included.
+
+    All of them when there are no more than ``wanted``.
+    """
+    if count <= wanted:
+        return torch.arange(count)
+    return torch.linspace(0, count - 1, wanted).round().long()
+
+
 def detail(path_a: Path, path_b: Path, side: str = "encoder",
            drop_dead: bool = True, squares: int = SQUARES,
            ribbons: int = RIBBONS, block: int = BLOCK) -> dict:
@@ -1021,13 +1232,16 @@ def detail(path_a: Path, path_b: Path, side: str = "encoder",
             two objectives; see :func:`compare_runs` for why the decoder
             reading has no content there.
         drop_dead: leave out features that never fired, as the numbers do.
-        squares: how many per-feature scores to return, in dictionary order.
+        squares: how many per-feature scores to sample, spread evenly across
+            the dictionary.
         ribbons: how many pairs to return.
         block: the side of the similarity block to return.
 
     Returns:
-        ``squares``, one matched score per feature in the dictionary's own
-        order; ``pairs``, triples of where the feature sits in its own
+        ``full``, the matched score of every live feature of ``path_a`` in the
+        dictionary's own order, NaN for a feature left without a counterpart;
+        ``squares``, ``squares`` of those taken evenly across the dictionary,
+        in the same order; ``pairs``, triples of where the feature sits in its own
         dictionary by firing rate, where its counterpart sits in the other, and
         how well they matched; and ``block``, a square piece of the similarity
         matrix over the most active features, ordered so that the pairing lies
@@ -1051,8 +1265,13 @@ def detail(path_a: Path, path_b: Path, side: str = "encoder",
     # the first hundred and forty slots instead would draw an arbitrary corner.
     active = rank_a[rows].argsort()[:block]
 
+    # Every feature of A, and an even sample of them for the figure that draws
+    # a part of the dictionary, both in the dictionary's own order.
+    every = _per_feature(rows, scores, a.shape[1])
+
     return {
-        "squares": [float(value) for value in scores[:squares]],
+        "full": every.tolist(),
+        "squares": every[_spread(every.numel(), squares)].tolist(),
         "pairs": [[float(rank_a[rows[index]]), float(rank_b[columns[index]]),
                    float(scores[index])] for index in chosen.tolist()],
         "block": (a[:, rows[active]].T @ b[:, columns[active]]).tolist(),
@@ -1138,6 +1357,32 @@ def by_kind(records: list[dict], key: str) -> dict[str, list[float]]:
 
     return {name: [sum(column) / len(rows) for column in zip(*rows)]
             for name, rows in sorted(grouped.items()) if rows}
+
+
+def pair_values(records: list[dict], key: str) -> dict[str, list[float]]:
+    """Every pair's value of one number, by kind.
+
+    The summary keeps each kind's mean and spread; a figure that shows the
+    spread itself needs the values behind them. Split the way the ceilings
+    are: one entry per objective's seed repeats, named after it, and
+    ``across`` for the comparison.
+
+    Args:
+        records: comparison records.
+        key: which number, such as ``firing_cka``.
+
+    Returns:
+        One list per kind, in record order. A kind with no pair carrying the
+        number is left out.
+    """
+    grouped: dict[str, list[float]] = {}
+    for record in records:
+        if key not in record:
+            continue
+        name = (group_of(record["a"]) if same_configuration(record)
+                else "across")
+        grouped.setdefault(name, []).append(record[key])
+    return {name: values for name, values in sorted(grouped.items())}
 
 
 def representatives(pairs: list[tuple[Path, Path]],
@@ -1248,12 +1493,60 @@ def load_coder(path: Path, device: torch.device | str = "cpu"):
     return coder.to(device).eval()
 
 
+#: Tokens per piece the CKA estimate is computed over. The estimator builds a
+#: tokens by tokens matrix for each piece, so a batch of the evaluation stream,
+#: 25,216 tokens, is cut into pieces of this size. The estimate is unbiased for
+#: any piece size, so this sets memory and speed and not what is measured.
+CKA_CHUNK = 1024
+
+#: The fewest tokens the estimator is defined on: it divides by the token
+#: count less three.
+CKA_MINIMUM = 4
+
+
+def _single_precision_gram(x: Tensor, y: Tensor) -> Tensor:
+    """The linear kernel, multiplied in single precision and handed on in double.
+
+    The products are where the time goes and single precision is enough for
+    them: each entry is a sum of a few hundred non-negative products. The
+    estimator then adds and subtracts sums over the whole matrix, which is
+    where single precision loses digits, so that part runs in double.
+    """
+    return (x.to(torch.float32) @ y.to(torch.float32).T).to(torch.float64)
+
+
+def song_hsic(x: Tensor, y: Tensor) -> Tensor:
+    """HSIC between two sets of codes over the same tokens, unbiased in the tokens.
+
+    The library's estimator after Song et al. (2007), with a linear kernel. It
+    corrects for the tokens being a sample and for nothing else, so it
+    estimates the dependence between these two dictionaries as they are. The
+    library's default, after Chun et al. (2025), also treats the features as a
+    sample from a larger population and drops every feature's pairing with
+    itself; in a sparse dictionary nearly all of a dictionary's dependence on
+    itself sits in those pairings, so its estimate of the denominator falls to
+    near zero or below and the ratio is not a CKA.
+
+    Args:
+        x: ``(tokens, features_a)``.
+        y: ``(tokens, features_b)``, the same tokens in the same order.
+
+    Returns:
+        A scalar, in double precision.
+    """
+    from nn_lib.analysis.similarity.cka import HSICEstimator, hsic
+
+    return hsic(x, y, estimator=HSICEstimator.SONG2007,
+                kernel_x=_single_precision_gram, kernel_y=_single_precision_gram)
+
+
 @torch.no_grad()
-def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
+def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int | None,
                        scale_a: float = 1.0, scale_b: float = 1.0,
                        binary: bool = False, null: bool = False,
                        device: torch.device | str = "cpu",
-                       seed: int = 0) -> dict:
+                       seed: int = 0, cka: bool = False,
+                       cka_chunk: int = CKA_CHUNK) -> dict:
     """How together every feature of one coder fires with every feature of the other.
 
     Accumulated in one streaming pass rather than materialised: the per-token
@@ -1271,7 +1564,9 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
         batches: an activation stream, usually over the evaluation split.
         source_key: the layer both coders read. The tokens must arrive
             unscaled, since each coder has its own scale applied below.
-        tokens: how many to read before stopping.
+        tokens: how many to read before stopping. None reads the stream to
+            its end, which for a single pass over the evaluation split is
+            every token in it, once.
         scale_a: the scalar ``coder_a``'s layer was divided by during its run.
         scale_b: the same for ``coder_b``. Separate rather than shared,
             because the scalars are measured from the first tokens of a
@@ -1294,6 +1589,14 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
             backbone runs once rather than twice.
         device: where to run.
         seed: for the shuffle, so a floor is reproducible.
+        cka: also measure linear CKA between the two coders' codes, in the
+            same pass, from the same codes the correlation reads, so under
+            ``binary`` it is CKA between the firing patterns. Accumulated the
+            way the library's streaming CKA accumulates it, one HSIC estimate
+            per piece summed over the stream, with :func:`song_hsic`. With
+            ``null``, also measured with the same shuffled order the
+            correlation floor uses.
+        cka_chunk: tokens per piece for the CKA estimate.
 
     Returns:
         ``correlation``, ``(features_a, features_b)`` in ``[-1, 1]`` and zero
@@ -1302,11 +1605,14 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
         each feature fired on, measured over these tokens so the frequency
         bands belong to this pass and not a different one; ``tokens``, how many
         were read; and ``null``, the same matrix with the correspondence
-        destroyed, when it was asked for.
+        destroyed, when it was asked for. With ``cka``, also ``cka`` and, with
+        ``null``, ``cka_null``.
 
     Raises:
-        ValueError: if the stream produced nothing, or the two coders read
-            different widths and so cannot be fed the same tokens.
+        ValueError: if the stream produced nothing, the two coders read
+            different widths and so cannot be fed the same tokens, or ``cka``
+            was asked for and either coder's codes do not vary, which leaves
+            nothing to normalise by.
     """
     if coder_a.d_in != coder_b.d_in:
         raise ValueError(
@@ -1337,8 +1643,14 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
     fired_a, fired_b = vector(width_a), vector(width_b)
     seen = 0
 
+    # The three HSIC sums CKA is the ratio of, and the fourth for its floor.
+    # The library's streaming CKA sums one estimate per batch without weighting
+    # by its size, since each is an unbiased estimate of the same quantity;
+    # the same is done here, one estimate per piece.
+    hsic_aa = hsic_bb = hsic_ab = hsic_null = 0.0
+
     for batch in batches:
-        if seen >= tokens:
+        if tokens is not None and seen >= tokens:
             break
         x = batch[source_key].to(device)
 
@@ -1360,12 +1672,27 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
             latents_b = latents_b.to(torch.float32)
 
         cross += latents_a.T @ latents_b
+        reordered = None
         if shuffled is not None:
             # The same tokens in a different order. Every column's own
             # statistics are untouched, so the only thing removed is which
             # token each firing belonged to.
             order = torch.randperm(latents_b.shape[0], generator=generator).to(device)
-            shuffled += latents_a.T @ latents_b[order]
+            reordered = latents_b[order]
+            shuffled += latents_a.T @ reordered
+
+        if cka:
+            for start in range(0, latents_a.shape[0], cka_chunk):
+                piece_a = latents_a[start:start + cka_chunk]
+                if piece_a.shape[0] < CKA_MINIMUM:
+                    continue
+                piece_b = latents_b[start:start + cka_chunk]
+                hsic_aa += float(song_hsic(piece_a, piece_a))
+                hsic_bb += float(song_hsic(piece_b, piece_b))
+                hsic_ab += float(song_hsic(piece_a, piece_b))
+                if reordered is not None:
+                    hsic_null += float(song_hsic(
+                        piece_a, reordered[start:start + cka_chunk]))
 
         sum_a += latents_a.sum(dim=0, dtype=torch.float64)
         sum_b += latents_b.sum(dim=0, dtype=torch.float64)
@@ -1406,6 +1733,18 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int,
     }
     if shuffled is not None:
         result["null"] = normalise(shuffled)
+
+    if cka:
+        if hsic_aa <= 0 or hsic_bb <= 0:
+            raise ValueError(
+                "a coder's codes do not vary over these tokens, so there is "
+                "nothing to normalise CKA by")
+        scale = math.sqrt(hsic_aa * hsic_bb)
+        result["cka"] = hsic_ab / scale
+        if shuffled is not None:
+            # Normalised by the same two self terms: shuffling one side's
+            # order leaves how that side depends on itself unchanged.
+            result["cka_null"] = hsic_null / scale
     return result
 
 
@@ -1531,7 +1870,8 @@ def detail_from_scores(scores: Tensor, rows: Tensor, columns: Tensor,
         columns: the matching indices into ``b``.
         rate_a: how often each feature of ``a`` fired, for the ordering.
         rate_b: the same for ``b``.
-        squares: how many per-feature scores to return.
+        squares: how many per-feature scores to sample, spread evenly across
+            the dictionary.
         ribbons: how many pairs to return.
         block: the side of the square piece of ``scores`` to return.
 
@@ -1546,8 +1886,11 @@ def detail_from_scores(scores: Tensor, rows: Tensor, columns: Tensor,
     chosen = torch.arange(0, rows.numel(), step)[:ribbons]
     active = rank_a[rows].argsort()[:block]
 
+    every = _per_feature(rows, paired, scores.shape[0])
+
     return {
-        "squares": [float(value) for value in paired[:squares]],
+        "full": every.tolist(),
+        "squares": every[_spread(every.numel(), squares)].tolist(),
         "pairs": [[float(rank_a[rows[index]]), float(rank_b[columns[index]]),
                    float(paired[index])] for index in chosen.tolist()],
         "block": scores[rows[active]][:, columns[active]].tolist(),
@@ -1556,12 +1899,13 @@ def detail_from_scores(scores: Tensor, rows: Tensor, columns: Tensor,
 
 
 def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
-                   tokens: int, close: float = 0.9, binary: bool = False,
+                   tokens: int | None, close: float = 0.9, binary: bool = False,
                    bands: int = 4, keep_distribution: bool = False,
                    assign: bool = True, null: bool = True,
                    device: torch.device | str = "cpu",
                    pairing: tuple[Tensor, Tensor] | None = None,
-                   keep_detail: bool = False, seed: int = 0) -> dict:
+                   keep_detail: bool = False, seed: int = 0,
+                   soft: bool = False, cka: bool = False) -> dict:
     """Two runs compared by what their features respond to.
 
     One stream feeds both coders, so every number here is measured on the same
@@ -1579,7 +1923,7 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
         path_b: the run it is compared against.
         batches: an activation stream over the evaluation split.
         source_key: the layer both coders read.
-        tokens: how many to read.
+        tokens: how many to read. None reads the stream to its end.
         close: the correlation above which two features count as responding to
             the same inputs.
         binary: compare whether features fired rather than how hard.
@@ -1601,6 +1945,13 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
             stripped before anything is written out. Needs ``assign``, since
             those figures are drawn against the pairing.
         seed: for the shuffle the floor uses.
+        soft: also soft match the two, under ``firing_soft_`` names, and the
+            floor under ``firing_null_soft_`` names. This is the reading the
+            soft matching score was defined on: correlations between units
+            over the same inputs.
+        cka: also measure linear CKA between the two coders' codes, as
+            ``firing_cka``, and with ``null`` its floor, as
+            ``firing_null_cka``, from the same shuffled order.
 
     Returns:
         ``firing_`` fields mirroring the weight reading's, the
@@ -1620,7 +1971,7 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
     measured = firing_correlation(coder_a, coder_b, batches, source_key, tokens,
                                   scale_a=scale_a, scale_b=scale_b,
                                   binary=binary, null=null, device=device,
-                                  seed=seed)
+                                  seed=seed, cka=cka)
     scores = measured["correlation"]
 
     record = {f"firing_{key}": value for key, value in
@@ -1638,6 +1989,11 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
         for key, value in assigned.items():
             record[f"firing_{key}"] = value
 
+    if soft:
+        for key, value in scores_soft_similarity(scores, close,
+                                                 keep_distribution).items():
+            record[f"firing_{key}"] = value
+
     if "null" in measured:
         floor = measured["null"]
         for key, value in scores_similarity(floor, close,
@@ -1647,6 +2003,15 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
             for key, value in scores_assigned_similarity(
                     floor, close, keep_distribution).items():
                 record[f"firing_null_{key}"] = value
+        if soft:
+            for key, value in scores_soft_similarity(floor, close,
+                                                     keep_distribution).items():
+                record[f"firing_null_{key}"] = value
+
+    if cka:
+        record["firing_cka"] = measured["cka"]
+        if "cka_null" in measured:
+            record["firing_null_cka"] = measured["cka_null"]
 
     if pairing is not None:
         rows, columns = pairing
