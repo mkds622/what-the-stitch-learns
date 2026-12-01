@@ -310,6 +310,13 @@ def run(cfg, resume: Path | None = None) -> dict:
     """
     from stitch.logging import get_logger, install_crash_handler, setup_logging
 
+    # Cases 3 and 4 read two layers, as case 2 does, and everything below would
+    # train them as case 2. Refused before anything is written.
+    if cfg.objective in ("case3", "case4"):
+        raise NotImplementedError(
+            f"objective {cfg.objective!r} trains the coder through the merged model, "
+            f"and no training path for it exists in this version")
+
     set_seed(cfg.train.seed)
 
     # The run's identity is fixed here, before anything can change the

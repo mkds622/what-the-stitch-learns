@@ -56,6 +56,43 @@ def test_case2_valid_when_both_present():
     cfg.validate()
 
 
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_require_model_b(objective):
+    cfg = Config(objective=objective)
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    with pytest.raises(ValueError, match="models.b"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_require_both_cuts(objective):
+    cfg = Config(objective=objective)
+    cfg.models.b = ModelConfig(label="B")
+    with pytest.raises(ValueError, match="cut in A"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_valid_when_both_present(objective):
+    cfg = Config(objective=objective)
+    cfg.models.b = ModelConfig(label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.validate()
+
+
+CONFIGS = Path(__file__).resolve().parents[1] / "configs"
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_the_main_configurations_of_cases_3_and_4(objective):
+    """Every setting is case 2's but the objective."""
+    two = load_config(CONFIGS / "case2_main.yaml").to_dict()
+    other = load_config(CONFIGS / f"{objective}_main.yaml").to_dict()
+    assert other.pop("objective") == objective
+    two.pop("objective")
+    assert other == two
+
+
 def test_cached_mode_requires_cache_dir():
     cfg = Config()
     cfg.activations.mode = "cached"

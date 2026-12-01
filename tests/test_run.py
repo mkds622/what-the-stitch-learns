@@ -419,3 +419,22 @@ def test_the_scales_are_recorded(cfg, tmp_path):
     summary = run(cfg)
     assert set(summary["scales"]) == set(cfg.activations.layers)
     assert all(value > 0 for value in summary["scales"].values())
+
+
+# ----------------------------------------------------------------------
+# objectives with no training path yet
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_are_refused_before_anything_is_written(cfg, tmp_path, objective):
+    """They read two layers, as case 2 does, and must not be trained as case 2."""
+    from stitch.run import run
+
+    cfg.objective = objective
+    cfg.models.b = ModelConfig(label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.logging.run_root = str(tmp_path / "runs")
+
+    with pytest.raises(NotImplementedError, match="merged model"):
+        run(cfg)
+    assert not (tmp_path / "runs").exists()

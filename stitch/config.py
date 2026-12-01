@@ -379,11 +379,17 @@ class Config:
     """The whole configuration for one run.
 
     ``objective`` selects what the coder is trained to reproduce. It is the only
-    field that distinguishes case 1 from case 2; everything else follows from it
-    through validation.
+    field that distinguishes the cases; everything else follows from it through
+    validation.
+
+      case1  A's activation, read and reconstructed at the same layer
+      case2  B's activation at the matching layer, read from A's
+      case3  B's output distribution, with the coder trained through the model
+             merged from A's upper half, the coder and B's lower half
+      case4  the true labels, through the same merged model
     """
 
-    objective: Literal["case1", "case2"] = "case1"
+    objective: Literal["case1", "case2", "case3", "case4"] = "case1"
     tag: str = ""                     # free-text label, appears in the run name
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     models: ModelsConfig = field(default_factory=ModelsConfig)
@@ -417,6 +423,16 @@ class Config:
             raise ValueError(
                 f"objective 'case2' needs an input layer from A and a target "
                 f"layer from B, got {self.activations.layers}")
+
+        if self.objective in ("case3", "case4") and self.models.b is None:
+            raise ValueError(
+                f"objective {self.objective!r} trains the coder through A's upper "
+                f"half and B's lower half, so models.b must be set")
+
+        if self.objective in ("case3", "case4") and len(self.activations.layers) != 2:
+            raise ValueError(
+                f"objective {self.objective!r} needs the cut in A the coder reads "
+                f"and the cut in B it writes into, got {self.activations.layers}")
 
         if self.activations.mode == "cached" and not self.activations.cache_dir:
             raise ValueError("activations.mode is 'cached' but no cache_dir is set")
