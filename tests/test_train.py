@@ -397,7 +397,8 @@ from stitch.activations import (                                      # noqa: E4
 from stitch.config import ModelConfig                                 # noqa: E402
 from stitch.data import build_loader                                  # noqa: E402
 from stitch.train import (                                            # noqa: E402
-    cached_step_inputs, image_step_inputs, soft_cross_entropy, train_images,
+    CoderConnector, cached_step_inputs, image_step_inputs, soft_cross_entropy,
+    train_images,
 )
 
 CHANNELS = 4
@@ -466,21 +467,32 @@ def fresh_coder():
     return coder, DeadFeatureTracker(coder.d_latent, 2)
 
 
+def forwards(upper, lower, connector):
+    """From the cache, connector then B's lower half; from images, A's upper half first.
+
+    The second is what the model merged by ``stitch`` computes, written out.
+    """
+    return (lambda activation: lower(connector(activation)),
+            lambda images: lower(connector(upper(images))))
+
+
 def train_through_b(tmp_path, through_b, cached: bool):
     (upper, lower, full_b), split = through_b
     cfg = image_cfg()
+    coder, tracker = fresh_coder()
+    connector = CoderConnector(coder, 2.0, 2.0)
+    from_cache, from_images = forwards(upper, lower, connector)
     if cached:
         path = build_image_cache(tmp_path / "cache",
                                  cache_settings(cfg, "add_12", {"crop_pct": 0.9}),
                                  upper, full_b, build_loader(cfg, split, 5, shuffle=False), "cpu")
-        dataset, step_inputs = CachedImages(path), cached_step_inputs
+        dataset, step_inputs, forward = CachedImages(path), cached_step_inputs, from_cache
     else:
-        dataset, step_inputs = split, image_step_inputs(upper, full_b)
+        dataset, step_inputs, forward = split, image_step_inputs(full_b), from_images
 
-    coder, tracker = fresh_coder()
     logger = FakeLogger()
     train_images(cfg, build_loader(cfg, dataset, PER_STEP, shuffle=True), step_inputs,
-                 b_distribution, coder, tracker, lower, scale_in=2.0, scale_out=2.0,
+                 forward, connector, b_distribution, tracker,
                  tokens_per_image=TOKENS_PER_IMAGE, scales={}, logger=logger,
                  run_dir=tmp_path / ("cached" if cached else "direct"))
     return coder, logger
@@ -527,10 +539,11 @@ def test_the_task_term_reaches_dead_features_through_b(tmp_path, through_b):
         tracker.steps_since_fired.zero_()
         tracker.steps_since_fired[:4] = 100
         before = coder.encoder.weight[:4].detach().clone()
+        connector = CoderConnector(coder, 1.0, 1.0)
         logger = FakeLogger()
         train_images(cfg, build_loader(cfg, split, PER_STEP, shuffle=True),
-                     image_step_inputs(upper, full_b), b_distribution, coder, tracker,
-                     lower, scale_in=1.0, scale_out=1.0, tokens_per_image=TOKENS_PER_IMAGE,
+                     image_step_inputs(full_b), forwards(upper, lower, connector)[1],
+                     connector, b_distribution, tracker, tokens_per_image=TOKENS_PER_IMAGE,
                      scales={}, logger=logger, run_dir=tmp_path / str(coefficient))
         silent = (coder.encoder.weight[:4].detach() - before).abs().sum(dim=1)
         return silent, logger.calls[-1][1]

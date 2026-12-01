@@ -457,8 +457,9 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
 
     The coder reads A at the cut, in case 2's units, and writes into B at the
     same depth; the loss is taken at B's output and reaches the coder through
-    B's lower half. A's activation comes from the images every step or from
-    the cache, by ``activations.mode``.
+    B's lower half. On the fly, training runs the model merged by ``stitch``;
+    from the cache, which holds A's activation at the cut, it runs the coder
+    and B's lower half. ``activations.mode`` chooses.
 
     The scales and centres are measured exactly as case 2 measures them, from
     the opening tokens of the same seeded stream, so the coder starts where
@@ -472,7 +473,10 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
     )
     from stitch.data import SHARED_PREPARATION, data_config
     from stitch.evaluate import check_gates, sparsity_metrics
-    from stitch.train import cached_step_inputs, image_step_inputs, train_images
+    from stitch.models import stitch, trace, trainable_parameters
+    from stitch.train import (
+        CoderConnector, cached_step_inputs, image_step_inputs, train_images,
+    )
 
     for note in cfg.pending_decisions():
         log.warning("pending: %s", note)
@@ -484,7 +488,7 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
     models, backbones = load_models(cfg)
     source_key, target_key = resolve_layers(cfg)
     source_label, source_node = parse_layer_key(source_key)
-    target_label, _ = parse_layer_key(target_key)
+    target_label, target_node = parse_layer_key(target_key)
 
     transform = shared_transform(backbones)
     normalizers = {label: normalizer_for(backbone) for label, backbone in backbones.items()}
@@ -515,7 +519,9 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
     if any(parameter.requires_grad for module in frozen for parameter in module.parameters()):
         raise RuntimeError("a backbone parameter is still trainable")
     upper.to(device).eval()
+    lower.to(device).eval()
     full_b.to(device).eval()
+    connector = CoderConnector(coder, scales[source_key], scales[target_key])
 
     label_map = label_map_for(cfg, eval_loader.dataset)
 
@@ -543,19 +549,29 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
             dataset = CachedImages(path)
             tokens_per_image = dataset.manifest["activation_shape"][0]
             step_inputs = cached_step_inputs
+
+            def forward(activation):
+                return lower(connector(activation))
         else:
             dataset = train_split
             with torch.no_grad():
                 tokens_per_image = upper(train_split[0][0][None].to(device)).shape[1]
-            step_inputs = image_step_inputs(upper, full_b)
+            step_inputs = image_step_inputs(full_b)
+
+            merged = stitch(trace(backbones[source_label]), source_node, connector,
+                            trace(backbones[target_label]), target_node)
+            stray = [parameter for parameter in trainable_parameters(merged)
+                     if not parameter.startswith("connector.")]
+            if stray:
+                raise RuntimeError(f"backbone parameters left trainable: {stray[:5]}")
+            forward = nn.Sequential(normalizers[source_label], merged).to(device).eval()
 
         loader = build_loader(cfg, dataset,
                               images_per_step(cfg.train.token_batch, tokens_per_image),
                               shuffle=True)
 
-        final = train_images(cfg, loader, step_inputs, match_b, coder, tracker, lower,
-                             scale_in=scales[source_key], scale_out=scales[target_key],
-                             tokens_per_image=tokens_per_image, scales=scales,
+        final = train_images(cfg, loader, step_inputs, forward, connector, match_b,
+                             tracker, tokens_per_image=tokens_per_image, scales=scales,
                              logger=logger, run_dir=run_dir,
                              evaluate=lambda current, step: measure(current),
                              resume=resume)

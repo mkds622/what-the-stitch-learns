@@ -262,37 +262,61 @@ def train(cfg, source, coder: SparseCoder, tracker: DeadFeatureTracker,
 # half. The loss is taken at B's output, and its gradient reaches the coder
 # through B's lower half. Both backbones are frozen; only the coder trains.
 #
-# The same step serves both ways of supplying A's activation: computed from
-# the images, or read from the cache. Where it comes from is the caller's
-# ``step_inputs``.
+# On the fly, the step runs the model merged by ``stitch``: A's upper half, the
+# coder as its connector, B's lower half. From the cache, it starts at A's
+# stored activation, so it runs the connector and B's lower half. The two are
+# the same computation. Where the inputs come from and which forward they take
+# is the caller's ``step_inputs`` and ``forward``; everything else is shared.
 #
 # The auxiliary term fits the dead features to the task loss's gradient with
 # respect to the reconstruction, taken from the main backward pass, so B's
 # lower half is not run backward a second time.
 # ----------------------------------------------------------------------
 
+class CoderConnector(nn.Module):
+    """The coder between A's cut and B's, in case 2's units.
+
+    A's activation is multiplied by ``scale_in`` for the coder and the coder's
+    output divided by ``scale_out`` for B. Keeps what the coder computed on its
+    last call, the reconstruction, latents and pre-activations, which the loop
+    needs and which a merged model does not return.
+    """
+
+    def __init__(self, coder: SparseCoder, scale_in: float, scale_out: float):
+        super().__init__()
+        self.coder = coder
+        self.scale_in = scale_in
+        self.scale_out = scale_out
+        self.recorded: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def forward(self, activation: torch.Tensor) -> torch.Tensor:
+        shape = activation.shape
+        reconstruction, latents, pre = self.coder(
+            activation.reshape(-1, shape[-1]) * self.scale_in, return_pre_activations=True)
+        self.recorded = (reconstruction, latents, pre)
+        return (reconstruction / self.scale_out).reshape(*shape[:-1], -1)
+
+
 def cached_step_inputs(batch, device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """A batch read from the image cache, on the device."""
+    """A batch read from the image cache: A's activation, B's logits, labels."""
     activation, b_logits, labels = batch
     return (activation.to(device, non_blocking=True).float(),
             b_logits.to(device, non_blocking=True).float(),
             labels.to(device, non_blocking=True))
 
 
-def image_step_inputs(upper: nn.Module, full_b: nn.Module) -> Callable:
-    """Batches of images, with A's activation and B's logits computed from them.
+def image_step_inputs(full_b: nn.Module) -> Callable:
+    """Batches of images, with B's logits computed from them.
 
     Args:
-        upper: images in ``[0, 1]`` to A's activation at the cut, frozen.
         full_b: images in ``[0, 1]`` to B's logits, frozen.
     """
     def step_inputs(batch, device):
         images, labels = batch
         images = images.to(device, non_blocking=True)
         with torch.no_grad():
-            activation = upper(images)
             b_logits = full_b(images)
-        return activation.float(), b_logits.float(), labels.to(device, non_blocking=True)
+        return images, b_logits.float(), labels.to(device, non_blocking=True)
 
     return step_inputs
 
@@ -302,9 +326,9 @@ def soft_cross_entropy(logits: torch.Tensor, target: torch.Tensor) -> torch.Tens
     return -(target * torch.log_softmax(logits.float(), dim=-1)).sum(dim=-1).mean()
 
 
-def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
-                 coder: SparseCoder, tracker: DeadFeatureTracker, lower: nn.Module,
-                 scale_in: float, scale_out: float, tokens_per_image: int,
+def train_images(cfg, loader, step_inputs: Callable, forward: Callable,
+                 connector: CoderConnector, task_loss: Callable,
+                 tracker: DeadFeatureTracker, tokens_per_image: int,
                  scales: dict[str, float], logger, run_dir: Path,
                  evaluate: Callable[[SparseCoder, int], dict] | None = None,
                  resume: Path | None = None) -> dict:
@@ -313,15 +337,14 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
     Args:
         cfg: the run configuration.
         loader: shuffled batches of whole images, or of their cache entries.
-        step_inputs: one batch to ``(activation, b_logits, labels)`` on the
-            device: A's activation at the cut, ``(images, tokens, width)``,
-            unscaled, B's logits on the same images, and their labels.
+        step_inputs: one batch to ``(inputs, b_logits, labels)`` on the device:
+            what ``forward`` takes, B's logits on the same images, and their
+            labels.
+        forward: ``inputs`` to B's logits through ``connector``; its modules
+            already on the device.
+        connector: the coder between the halves, read for what it computed.
         task_loss: ``(logits, b_logits, labels)`` to the loss.
-        coder: the coder to train.
-        tracker: its dead feature tracker.
-        lower: B's lower half, frozen.
-        scale_in: the scalar A's activation is multiplied by for the coder.
-        scale_out: the scalar the coder's output is divided by for B.
+        tracker: the coder's dead feature tracker.
         tokens_per_image: tokens in one image's activation.
         scales: recorded in every checkpoint.
         logger: anything with ``log_metrics(dict, step)``.
@@ -333,9 +356,9 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
         The metrics from the final step.
     """
     device = torch.device(cfg.train.device)
+    coder = connector.coder
     coder.to(device)
     tracker.to(device)
-    lower.to(device).eval()
 
     optimiser = build_optimizer(cfg, coder)
     half = cfg.train.dtype == "float16" and device.type == "cuda"
@@ -366,8 +389,8 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
 
     try:
         while step < total_steps:
-            activation, b_logits, labels = step_inputs(next(batches), device)
-            images, length, width = activation.shape
+            inputs, b_logits, labels = step_inputs(next(batches), device)
+            images = b_logits.shape[0]
 
             optimiser.zero_grad(set_to_none=True)
 
@@ -376,12 +399,11 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
             dead = tracker.dead_mask.clone() if use_aux else None
 
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=half):
-                reconstruction, latents, pre = coder(
-                    activation.reshape(-1, width) * scale_in, return_pre_activations=True)
+                logits = forward(inputs)
+                reconstruction, latents, pre = connector.recorded
                 tracker.update(latents)
                 if use_aux:
                     reconstruction.retain_grad()
-                logits = lower((reconstruction / scale_out).reshape(images, length, -1))
                 task = task_loss(logits, b_logits, labels)
 
             scaler.scale(task).backward(retain_graph=use_aux)
@@ -406,7 +428,7 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
             coder.normalize_decoder_columns()
 
             step += 1
-            tokens += images * length
+            tokens += images * tokens_per_image
 
             if step % cfg.train.log_every == 0 or step == total_steps:
                 with torch.no_grad():
@@ -432,6 +454,8 @@ def train_images(cfg, loader, step_inputs: Callable, task_loss: Callable,
                             pre.float().masked_fill(~dead, float("-inf"))
                             .topk(count, dim=-1).values.mean())
                 logger.log_metrics(metrics, step=step)
+
+            connector.recorded = None
 
             if evaluate is not None and step % cfg.train.eval_every == 0:
                 logger.log_metrics(evaluate(coder, step), step=step)
