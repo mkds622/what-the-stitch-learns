@@ -409,30 +409,20 @@ class Config:
         Checks only what is knowable without touching the filesystem or the GPU.
         Anything requiring those is checked at the point of use.
         """
-        if self.objective == "case2" and self.models.b is None:
+        if self.objective != "case1" and self.models.b is None:
             raise ValueError(
-                "objective 'case2' reads model A and reproduces model B's "
-                "activation, so models.b must be set")
+                f"objective {self.objective!r} reads model A and writes into model B, "
+                f"so models.b must be set")
 
         if self.objective == "case1" and len(self.activations.layers) != 1:
             raise ValueError(
                 f"objective 'case1' uses exactly one layer, got "
                 f"{self.activations.layers}")
 
-        if self.objective == "case2" and len(self.activations.layers) != 2:
+        if self.objective != "case1" and len(self.activations.layers) != 2:
             raise ValueError(
-                f"objective 'case2' needs an input layer from A and a target "
+                f"objective {self.objective!r} needs an input layer from A and a "
                 f"layer from B, got {self.activations.layers}")
-
-        if self.objective in ("case3", "case4") and self.models.b is None:
-            raise ValueError(
-                f"objective {self.objective!r} trains the coder through A's upper "
-                f"half and B's lower half, so models.b must be set")
-
-        if self.objective in ("case3", "case4") and len(self.activations.layers) != 2:
-            raise ValueError(
-                f"objective {self.objective!r} needs the cut in A the coder reads "
-                f"and the cut in B it writes into, got {self.activations.layers}")
 
         if self.objective in ("case3", "case4") and self.activations.mode == "gaussian":
             raise ValueError(

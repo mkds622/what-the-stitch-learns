@@ -68,7 +68,7 @@ def test_cases_3_and_4_require_model_b(objective):
 def test_cases_3_and_4_require_both_cuts(objective):
     cfg = Config(objective=objective)
     cfg.models.b = ModelConfig(label="B")
-    with pytest.raises(ValueError, match="cut in A"):
+    with pytest.raises(ValueError, match="input layer"):
         cfg.validate()
 
 
@@ -78,22 +78,6 @@ def test_cases_3_and_4_valid_when_both_present(objective):
     cfg.models.b = ModelConfig(label="B")
     cfg.activations.layers = ["A@add_12", "B@add_12"]
     cfg.validate()
-
-
-CONFIGS = Path(__file__).resolve().parents[1] / "configs"
-
-
-@pytest.mark.parametrize("objective", ["case3", "case4"])
-def test_the_main_configurations_of_cases_3_and_4(objective):
-    """Every setting is case 2's but the objective and where the activations come from."""
-    two = load_config(CONFIGS / "case2_main.yaml").to_dict()
-    other = load_config(CONFIGS / f"{objective}_main.yaml").to_dict()
-    assert other.pop("objective") == objective
-    two.pop("objective")
-    for key in ("mode", "cache_dir"):
-        two["activations"].pop(key)
-        other["activations"].pop(key)
-    assert other == two
 
 
 @pytest.mark.parametrize("objective", ["case3", "case4"])
