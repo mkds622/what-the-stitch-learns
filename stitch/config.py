@@ -434,6 +434,11 @@ class Config:
                 f"objective {self.objective!r} needs the cut in A the coder reads "
                 f"and the cut in B it writes into, got {self.activations.layers}")
 
+        if self.objective in ("case3", "case4") and self.activations.mode == "gaussian":
+            raise ValueError(
+                f"objective {self.objective!r} trains through the models' own layers "
+                f"on real images, so activations.mode must be 'on_the_fly' or 'cached'")
+
         if self.activations.mode == "cached" and not self.activations.cache_dir:
             raise ValueError("activations.mode is 'cached' but no cache_dir is set")
 

@@ -56,7 +56,8 @@ coder:
     aux_k_frac: 0.05
 
 activations:
-  mode: on_the_fly
+  mode: cached
+  cache_dir: cache                   # one folder per execution, deleted when it ends
   # Two entries: the cut in A the coder reads, and the cut in B it writes into.
   layers: ["A@add_12", "B@add_12"]
   extraction_batch_size: 128
