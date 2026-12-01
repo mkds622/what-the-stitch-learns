@@ -310,12 +310,10 @@ def run(cfg, resume: Path | None = None) -> dict:
     """
     from stitch.logging import get_logger, install_crash_handler, setup_logging
 
-    # Cases 3 and 4 read two layers, as case 2 does, and everything below would
-    # train them as case 2. Refused before anything is written.
-    if cfg.objective in ("case3", "case4"):
+    if cfg.objective == "case4":
         raise NotImplementedError(
-            f"objective {cfg.objective!r} trains the coder through the merged model, "
-            f"and no training path for it exists in this version")
+            "objective 'case4' trains against the labels, and its loss is not "
+            "built in this version")
 
     set_seed(cfg.train.seed)
 
@@ -332,6 +330,11 @@ def run(cfg, resume: Path | None = None) -> dict:
     setup_logging(run_dir, console=True)
     install_crash_handler(run_dir, crash_dir=Path(cfg.logging.run_root) / "crashes",
                           logger=logger, context={"hash": config_hash})
+
+    # Cases 3 and 4 take their loss at B's output, on whole images, and have a
+    # path of their own from here.
+    if cfg.objective in ("case3", "case4"):
+        return run_through_b(cfg, resume, logger, run_dir, name, config_hash)
 
     # What the reconstruction gate judges this coder against. Resolved after
     # the identity is pinned, because it is already determined by the ranking
@@ -431,6 +434,149 @@ def run(cfg, resume: Path | None = None) -> dict:
     summary = {"hash": config_hash, "run_name": name, "scales": scales,
                **final, **held_out_metrics, **train_dead, **wider, **baseline,
                **substitution}
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    logger.end_run()
+
+    log.info("run complete: %s", run_dir)
+    return summary
+
+
+# ----------------------------------------------------------------------
+# cases 3 and 4: the coder between A's upper half and B's lower half
+# ----------------------------------------------------------------------
+
+def match_b(logits, b_logits, labels):
+    """Case 3: cross-entropy against B's own distribution, temperature 1."""
+    from stitch.train import soft_cross_entropy
+
+    return soft_cross_entropy(logits, torch.softmax(b_logits.float(), dim=-1))
+
+
+def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: str) -> dict:
+    """A run of case 3 or case 4, after the run directory and logging are set up.
+
+    The coder reads A at the cut, in case 2's units, and writes into B at the
+    same depth; the loss is taken at B's output and reaches the coder through
+    B's lower half. A's activation comes from the images every step or from
+    the cache, by ``activations.mode``.
+
+    The scales and centres are measured exactly as case 2 measures them, from
+    the opening tokens of the same seeded stream, so the coder starts where
+    case 2's does and works in the same units.
+    """
+    from torch import nn
+
+    from stitch.activations import (
+        CachedImages, OnTheFlyActivations, build_image_cache, cache_settings,
+        execution_cache_scope, images_per_step,
+    )
+    from stitch.data import SHARED_PREPARATION, data_config
+    from stitch.evaluate import check_gates, sparsity_metrics
+    from stitch.train import cached_step_inputs, image_step_inputs, train_images
+
+    for note in cfg.pending_decisions():
+        log.warning("pending: %s", note)
+
+    logger.log_params(cfg.flat())
+    logger.log_dict({"hash": config_hash, "pending": cfg.pending_decisions()}, "config.json")
+
+    device = cfg.train.device
+    models, backbones = load_models(cfg)
+    source_key, target_key = resolve_layers(cfg)
+    source_label, source_node = parse_layer_key(source_key)
+    target_label, _ = parse_layer_key(target_key)
+
+    transform = shared_transform(backbones)
+    normalizers = {label: normalizer_for(backbone) for label, backbone in backbones.items()}
+    batch_size = cfg.activations.extraction_batch_size
+    train_split = build_dataset(cfg, cfg.dataset.split, transform)
+    eval_loader = build_loader(cfg, build_dataset(cfg, cfg.dataset.eval_split, transform),
+                               batch_size, shuffle=False)
+
+    tokens = OnTheFlyActivations(cfg, models,
+                                 build_loader(cfg, train_split, batch_size, shuffle=True),
+                                 normalizers)
+    held_out_tokens = OnTheFlyActivations(cfg, models, eval_loader, normalizers)
+    held_out_tokens.set_scales(tokens.scales())
+
+    widths, centres, scales = tokens.widths(), tokens.centres(), tokens.scales()
+    coder, tracker = build_coder(cfg, widths[source_key], widths[target_key],
+                                 b_pre_init=centres[source_key],
+                                 b_d_init=centres[target_key])
+    logger.log_dict(scales, "scales.json")
+    logger.log_dict({key: value.tolist() for key, value in centres.items()},
+                    "centres.json")
+
+    upper, lower, reference_upper = build_halves(cfg, models, backbones)
+    full_b = nn.Sequential(normalizers[target_label], backbones[target_label])
+    frozen = [*models.values(), *backbones.values(), upper, lower, reference_upper, full_b]
+    for module in frozen:
+        module.requires_grad_(False)
+    if any(parameter.requires_grad for module in frozen for parameter in module.parameters()):
+        raise RuntimeError("a backbone parameter is still trainable")
+    upper.to(device).eval()
+    full_b.to(device).eval()
+
+    label_map = label_map_for(cfg, eval_loader.dataset)
+
+    def measure(current) -> dict:
+        metrics = sparsity_metrics(current, held_out(held_out_tokens, cfg), source_key,
+                                   cfg.eval.batches, device)
+        gates = check_gates(metrics, cfg, current.d_out)
+        metrics.update({f"gate_{gate}": float(value) for gate, value in gates.items()})
+        metrics.update(substitution_accuracy(
+            current, upper, lower, eval_loader,
+            scale_in=scales[source_key], scale_out=scales[target_key],
+            max_images=cfg.eval.images, device=device, label_map=label_map,
+            reference_upper=reference_upper, match_distribution=True))
+        return metrics
+
+    with execution_cache_scope() as scope:
+        if cfg.activations.mode == "cached":
+            preparation = data_config(backbones[source_label])
+            settings = cache_settings(cfg, source_node,
+                                      {key: preparation.get(key) for key in SHARED_PREPARATION})
+            path = build_image_cache(scope.folder(cfg.activations.cache_dir), settings,
+                                     upper, full_b,
+                                     build_loader(cfg, train_split, batch_size, shuffle=False),
+                                     device)
+            dataset = CachedImages(path)
+            tokens_per_image = dataset.manifest["activation_shape"][0]
+            step_inputs = cached_step_inputs
+        else:
+            dataset = train_split
+            with torch.no_grad():
+                tokens_per_image = upper(train_split[0][0][None].to(device)).shape[1]
+            step_inputs = image_step_inputs(upper, full_b)
+
+        loader = build_loader(cfg, dataset,
+                              images_per_step(cfg.train.token_batch, tokens_per_image),
+                              shuffle=True)
+
+        final = train_images(cfg, loader, step_inputs, match_b, coder, tracker, lower,
+                             scale_in=scales[source_key], scale_out=scales[target_key],
+                             tokens_per_image=tokens_per_image, scales=scales,
+                             logger=logger, run_dir=run_dir,
+                             evaluate=lambda current, step: measure(current),
+                             resume=resume)
+
+    step = int(final.get("tokens", 0))
+    held_out_metrics = measure(coder)
+    logger.log_metrics(held_out_metrics, step=step)
+
+    train_dead = {"train_dead": tracker.dead_fraction}
+    logger.log_metrics(train_dead, step=step)
+
+    wider = silent_at_wider_window(coder, held_out_tokens.batches(), source_key,
+                                   cfg.eval.wider_tokens, device)
+    logger.log_metrics(wider, step=step)
+
+    frequencies = feature_frequencies(coder, held_out(held_out_tokens, cfg), source_key,
+                                      cfg.eval.batches, device)
+    logger.log_dict({"frequencies": frequencies.tolist()}, "feature_frequencies.json")
+
+    summary = {"hash": config_hash, "run_name": name, "scales": scales,
+               **final, **held_out_metrics, **train_dead, **wider}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     logger.end_run()
 
