@@ -626,10 +626,43 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
     return summary
 
 
+def tokens_per_image(model_cfg) -> int | None:
+    """Tokens in one image's activation, from the architecture alone, or None.
+
+    Builds the model without its weights. None for a model that is not a timm
+    vision transformer, whose token count is then known only once a run starts.
+    """
+    if model_cfg.source != "timm":
+        return None
+    import timm
+
+    model = timm.create_model(model_cfg.name, pretrained=False)
+    patches = getattr(getattr(model, "patch_embed", None), "num_patches", None)
+    if patches is None:
+        return None
+    return patches + getattr(model, "num_prefix_tokens", 0)
+
+
 def describe(cfg) -> str:
     """What a run would do, without doing any of it."""
     source_key, target_key = resolve_layers(cfg)
     steps = -(-cfg.train.tokens // cfg.train.token_batch)
+    budget = (f"{cfg.train.tokens:,} tokens, {steps:,} steps "
+              f"of {cfg.train.token_batch:,}")
+
+    # Cases 3 and 4 step on whole images, as many as come nearest token_batch.
+    if cfg.objective in ("case3", "case4"):
+        from stitch.activations import images_per_step
+
+        per_image = tokens_per_image(cfg.models.a)
+        if per_image is None:
+            budget = (f"{cfg.train.tokens:,} tokens, in whole images nearest "
+                      f"{cfg.train.token_batch:,} tokens per step")
+        else:
+            images = images_per_step(cfg.train.token_batch, per_image)
+            steps = -(-cfg.train.tokens // (images * per_image))
+            budget = (f"{cfg.train.tokens:,} tokens, {steps:,} steps "
+                      f"of {images} images, {images * per_image:,} tokens")
 
     lines = [
         f"objective         {cfg.objective}",
@@ -643,8 +676,7 @@ def describe(cfg) -> str:
         f"dictionary        {cfg.coder.expansion}x, {cfg.coder.sparsity.mode} sparsity",
         f"judged against    {cfg.eval.fit_fraction:g} of a linear fit of "
         f"{cfg.eval.linear_fit:g}",
-        f"budget            {cfg.train.tokens:,} tokens, {steps:,} steps "
-        f"of {cfg.train.token_batch:,}",
+        f"budget            {budget}",
         f"device            {cfg.train.device}, {cfg.train.dtype}",
     ]
     pending = cfg.pending_decisions()

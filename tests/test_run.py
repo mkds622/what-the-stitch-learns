@@ -85,6 +85,18 @@ def test_describe_rounds_a_partial_step_up(cfg):
     assert "11 steps" in describe(cfg)
 
 
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_describe_counts_whole_image_steps_for_cases_3_and_4(cfg, objective):
+    """21 images of 197 tokens per step, as training takes them."""
+    cfg.objective = objective
+    cfg.models.a.name = "vit_base_patch16_224.augreg_in21k_ft_in1k"
+    cfg.models.b = ModelConfig(name="deit_base_patch16_224.fb_in1k", label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.train.tokens = 400_000_000
+    cfg.train.token_batch = 4096
+    assert "96,689 steps of 21 images, 4,137 tokens" in describe(cfg)
+
+
 def test_describe_carries_the_hash(cfg):
     assert cfg.hash() in describe(cfg)
 
