@@ -97,6 +97,19 @@ def test_describe_counts_whole_image_steps_for_cases_3_and_4(cfg, objective):
     assert "96,689 steps of 21 images, 4,137 tokens" in describe(cfg)
 
 
+@pytest.mark.parametrize("objective, target", [
+    ("case3", "B's output distribution"), ("case4", "the true labels")])
+def test_describe_says_cases_3_and_4_write_into_b_and_what_they_are_trained_against(
+        cfg, objective, target):
+    cfg.objective = objective
+    cfg.models.b = ModelConfig(name="deit_base_patch16_224.fb_in1k", label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    text = describe(cfg)
+    assert "writes into       B@add_12" in text
+    assert f"trained against   {target}" in text
+    assert "reconstructs" not in text and "linear fit" not in text
+
+
 def test_describe_carries_the_hash(cfg):
     assert cfg.hash() in describe(cfg)
 

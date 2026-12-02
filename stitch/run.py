@@ -650,6 +650,19 @@ def describe(cfg) -> str:
     budget = (f"{cfg.train.tokens:,} tokens, {steps:,} steps "
               f"of {cfg.train.token_batch:,}")
 
+    # What the coder produces and what it is held to. Cases 3 and 4 write into
+    # B at the cut and are trained against B's output, with no explained
+    # variance for the reconstruction gate to judge.
+    produces = f"reconstructs      {target_key}"
+    judged = (f"judged against    {cfg.eval.fit_fraction:g} of a linear fit of "
+              f"{cfg.eval.linear_fit:g}")
+    if cfg.objective == "case3":
+        produces = f"writes into       {target_key}"
+        judged = "trained against   B's output distribution, at temperature 1"
+    elif cfg.objective == "case4":
+        produces = f"writes into       {target_key}"
+        judged = "trained against   the true labels, in B's numbering"
+
     # Cases 3 and 4 step on whole images, as many as come nearest token_batch.
     if cfg.objective in ("case3", "case4"):
         from stitch.activations import images_per_step
@@ -671,11 +684,10 @@ def describe(cfg) -> str:
         f"dataset           {cfg.dataset.name} at {cfg.dataset.root or '(unset)'}"
         + ("   (unused: tokens are generated)" if cfg.activations.mode == "gaussian" else ""),
         f"reads             {source_key}",
-        f"reconstructs      {target_key}",
+        produces,
         f"activations       {cfg.activations.mode}, scaling {cfg.activations.scaling}",
         f"dictionary        {cfg.coder.expansion}x, {cfg.coder.sparsity.mode} sparsity",
-        f"judged against    {cfg.eval.fit_fraction:g} of a linear fit of "
-        f"{cfg.eval.linear_fit:g}",
+        judged,
         f"budget            {budget}",
         f"device            {cfg.train.device}, {cfg.train.dtype}",
     ]
