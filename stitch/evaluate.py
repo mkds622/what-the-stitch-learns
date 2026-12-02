@@ -381,7 +381,7 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
                           label_map: Tensor | None = None,
                           reference_upper: nn.Module | None = None,
                           baseline: nn.Module | None = None,
-                          match_distribution: bool = False,
+                          task_loss: str | None = None,
                           ) -> dict[str, float]:
     """What the model predicts when the coder's output replaces the activation.
 
@@ -426,9 +426,11 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
             arrives in, because the sweep that fitted it never scaled anything.
             The coder is the one working in scaled units, and the scaling is
             undone on its output alone.
-        match_distribution: also report ``eval_task_loss``, the cross-entropy
+        task_loss: also report ``eval_task_loss``, the training loss of case 3
+            or case 4 on held-out images: ``"distribution"``, the cross-entropy
             of the substituted prediction against the unmodified model's
-            distribution, case 3's loss on held-out images.
+            distribution; ``"labels"``, its cross-entropy against the labels,
+            in the model's numbering.
 
     Returns:
         Top-1 accuracy of the unmodified model, top-1 with the reconstruction
@@ -460,7 +462,9 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
 
     correct_plain = correct_substituted = agreed = seen = 0
     correct_baseline = agreed_baseline = 0
-    distribution_loss = 0.0
+    summed_loss = 0.0
+    if task_loss not in (None, "distribution", "labels"):
+        raise ValueError(f"unknown task loss {task_loss!r}")
 
     for images, labels in loader:
         if seen >= max_images:
@@ -482,10 +486,13 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
         plain_class = plain.argmax(dim=-1)
         substituted_class = substituted.argmax(dim=-1)
 
-        if match_distribution:
-            distribution_loss += float(-(torch.softmax(plain.float(), dim=-1)
-                                         * torch.log_softmax(substituted.float(), dim=-1))
-                                       .sum(dim=-1).sum())
+        if task_loss == "distribution":
+            summed_loss += float(-(torch.softmax(plain.float(), dim=-1)
+                                   * torch.log_softmax(substituted.float(), dim=-1))
+                                 .sum(dim=-1).sum())
+        elif task_loss == "labels":
+            summed_loss += float(nn.functional.cross_entropy(
+                substituted.float(), labels, reduction="sum"))
 
         correct_plain += int((plain_class == labels).sum())
         correct_substituted += int((substituted_class == labels).sum())
@@ -515,8 +522,8 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
         "images": float(seen),
     }
 
-    if match_distribution:
-        result["eval_task_loss"] = distribution_loss / seen
+    if task_loss is not None:
+        result["eval_task_loss"] = summed_loss / seen
 
     if baseline is not None:
         baseline_top1 = correct_baseline / seen

@@ -552,3 +552,31 @@ def test_the_task_term_reaches_dead_features_through_b(tmp_path, through_b):
     with_term, metrics = dead_rows_moved(1.0)
     assert "aux_dead_preactivation" in metrics
     assert float(with_term.sum()) > float(without.sum())
+
+
+def test_against_the_labels_the_loop_trains_without_bs_output(tmp_path, through_b):
+    """Case 4 reads only the labels, so B's output is not computed."""
+    (upper, lower, full_b), split = through_b
+    cfg = image_cfg()
+    coder, tracker = fresh_coder()
+    untrained = coder.encoder.weight.detach().clone()
+    connector = CoderConnector(coder, 2.0, 2.0)
+    step_inputs = image_step_inputs(None)
+    assert step_inputs(split_batch(split), "cpu")[1] is None
+
+    def labels_loss(logits, b_logits, labels):
+        assert b_logits is None
+        return torch.nn.functional.cross_entropy(logits.float(), labels)
+
+    logger = FakeLogger()
+    train_images(cfg, build_loader(cfg, split, PER_STEP, shuffle=True), step_inputs,
+                 forwards(upper, lower, connector)[1], connector, labels_loss, tracker,
+                 tokens_per_image=TOKENS_PER_IMAGE, scales={}, logger=logger,
+                 run_dir=tmp_path / "labels")
+    assert logger.steps == list(range(1, 13))
+    assert not torch.equal(coder.encoder.weight.detach(), untrained)
+
+
+def split_batch(split):
+    images, labels = zip(*(split[index] for index in range(PER_STEP)))
+    return torch.stack(images), torch.stack(labels)

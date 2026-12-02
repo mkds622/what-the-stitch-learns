@@ -310,11 +310,6 @@ def run(cfg, resume: Path | None = None) -> dict:
     """
     from stitch.logging import get_logger, install_crash_handler, setup_logging
 
-    if cfg.objective == "case4":
-        raise NotImplementedError(
-            "objective 'case4' trains against the labels, and its loss is not "
-            "built in this version")
-
     set_seed(cfg.train.seed)
 
     # The run's identity is fixed here, before anything can change the
@@ -452,6 +447,21 @@ def match_b(logits, b_logits, labels):
     return soft_cross_entropy(logits, torch.softmax(b_logits.float(), dim=-1))
 
 
+def match_labels(label_map):
+    """Case 4: cross-entropy against the true labels, in B's numbering.
+
+    Args:
+        label_map: the loader's class numbering into B's, on the device, or
+            None when the two are the same.
+    """
+    def loss(logits, b_logits, labels):
+        if label_map is not None:
+            labels = label_map[labels]
+        return torch.nn.functional.cross_entropy(logits.float(), labels)
+
+    return loss
+
+
 def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: str) -> dict:
     """A run of case 3 or case 4, after the run directory and logging are set up.
 
@@ -525,6 +535,22 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
 
     label_map = label_map_for(cfg, eval_loader.dataset)
 
+    if cfg.objective == "case3":
+        task_loss, held_out_loss = match_b, "distribution"
+    else:
+        # Training labels are the training split's numbering; a dataset that
+        # numbers its classes differently from B trains on the wrong classes
+        # unless they are translated.
+        train_map = label_map_for(cfg, train_split)
+        b_classes = getattr(backbones[target_label], "num_classes", None)
+        if (not cfg.dataset.label_reference and b_classes is not None
+                and len(train_split.classes) != b_classes):
+            raise ValueError(
+                f"the training split has {len(train_split.classes)} classes and B predicts "
+                f"{b_classes}, with no translation between them; set dataset.label_reference")
+        task_loss = match_labels(None if train_map is None else train_map.to(device))
+        held_out_loss = "labels"
+
     def measure(current) -> dict:
         metrics = sparsity_metrics(current, held_out(held_out_tokens, cfg), source_key,
                                    cfg.eval.batches, device)
@@ -534,7 +560,7 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
             current, upper, lower, eval_loader,
             scale_in=scales[source_key], scale_out=scales[target_key],
             max_images=cfg.eval.images, device=device, label_map=label_map,
-            reference_upper=reference_upper, match_distribution=True))
+            reference_upper=reference_upper, task_loss=held_out_loss))
         return metrics
 
     with execution_cache_scope() as scope:
@@ -556,7 +582,7 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
             dataset = train_split
             with torch.no_grad():
                 tokens_per_image = upper(train_split[0][0][None].to(device)).shape[1]
-            step_inputs = image_step_inputs(full_b)
+            step_inputs = image_step_inputs(full_b if cfg.objective == "case3" else None)
 
             merged = stitch(trace(backbones[source_label]), source_node, connector,
                             trace(backbones[target_label]), target_node)
@@ -570,7 +596,7 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
                               images_per_step(cfg.train.token_batch, tokens_per_image),
                               shuffle=True)
 
-        final = train_images(cfg, loader, step_inputs, forward, connector, match_b,
+        final = train_images(cfg, loader, step_inputs, forward, connector, task_loss,
                              tracker, tokens_per_image=tokens_per_image, scales=scales,
                              logger=logger, run_dir=run_dir,
                              evaluate=lambda current, step: measure(current),

@@ -970,7 +970,7 @@ def test_without_an_explained_variance_there_is_no_reconstruction_gate(cfg):
 def test_the_task_loss_is_the_cross_entropy_against_the_models_own_distribution(loader):
     upper, lower = Upper(), Lower()
     result = substitution_accuracy(HalfCoder(), upper, lower, loader, scale_in=1.0,
-                                   scale_out=1.0, max_images=32, match_distribution=True)
+                                   scale_out=1.0, max_images=32, task_loss="distribution")
     with torch.no_grad():
         images = torch.cat([batch for batch, _ in loader])
         plain = lower(upper(images))
@@ -979,3 +979,17 @@ def test_the_task_loss_is_the_cross_entropy_against_the_models_own_distribution(
     assert result["eval_task_loss"] == pytest.approx(float(expected), rel=1e-5)
     assert "eval_task_loss" not in substitution_accuracy(
         HalfCoder(), upper, lower, loader, scale_in=1.0, scale_out=1.0, max_images=32)
+
+
+def test_the_task_loss_against_the_labels_reads_them_in_the_models_numbering(loader):
+    upper, lower = Upper(), Lower()
+    label_map = torch.tensor([4, 3, 2, 1, 0])
+    result = substitution_accuracy(HalfCoder(), upper, lower, loader, scale_in=1.0,
+                                   scale_out=1.0, max_images=32, label_map=label_map,
+                                   task_loss="labels")
+    with torch.no_grad():
+        images = torch.cat([batch for batch, _ in loader])
+        labels = torch.cat([batch for _, batch in loader])
+        substituted = lower(upper(images) * 0.5)
+        expected = torch.nn.functional.cross_entropy(substituted, label_map[labels])
+    assert result["eval_task_loss"] == pytest.approx(float(expected), rel=1e-5)

@@ -305,18 +305,21 @@ def cached_step_inputs(batch, device) -> tuple[torch.Tensor, torch.Tensor, torch
             labels.to(device, non_blocking=True))
 
 
-def image_step_inputs(full_b: nn.Module) -> Callable:
-    """Batches of images, with B's logits computed from them.
+def image_step_inputs(full_b: nn.Module | None) -> Callable:
+    """Batches of images, with B's logits computed from them when the loss needs them.
 
     Args:
-        full_b: images in ``[0, 1]`` to B's logits, frozen.
+        full_b: images in ``[0, 1]`` to B's logits, frozen; None when the loss
+            does not read B's output, and ``b_logits`` is then None.
     """
     def step_inputs(batch, device):
         images, labels = batch
         images = images.to(device, non_blocking=True)
-        with torch.no_grad():
-            b_logits = full_b(images)
-        return images, b_logits.float(), labels.to(device, non_blocking=True)
+        b_logits = None
+        if full_b is not None:
+            with torch.no_grad():
+                b_logits = full_b(images).float()
+        return images, b_logits, labels.to(device, non_blocking=True)
 
     return step_inputs
 
@@ -390,7 +393,7 @@ def train_images(cfg, loader, step_inputs: Callable, forward: Callable,
     try:
         while step < total_steps:
             inputs, b_logits, labels = step_inputs(next(batches), device)
-            images = b_logits.shape[0]
+            images = labels.shape[0]
 
             optimiser.zero_grad(set_to_none=True)
 

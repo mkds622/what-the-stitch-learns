@@ -422,18 +422,19 @@ def test_the_scales_are_recorded(cfg, tmp_path):
 
 
 # ----------------------------------------------------------------------
-# objectives with no training path yet
+# case 4: the labels, in B's numbering
 # ----------------------------------------------------------------------
 
-def test_case_4_is_refused_before_anything_is_written(cfg, tmp_path):
-    """It reads two layers, as case 2 does, and must not be trained as anything else."""
-    from stitch.run import run
+def test_case_4_takes_the_cross_entropy_against_the_translated_labels():
+    from stitch.run import match_labels
 
-    cfg.objective = "case4"
-    cfg.models.b = ModelConfig(label="B")
-    cfg.activations.layers = ["A@add_12", "B@add_12"]
-    cfg.logging.run_root = str(tmp_path / "runs")
+    torch.manual_seed(0)
+    logits = torch.randn(6, 10)
+    labels = torch.tensor([0, 1, 2, 0, 1, 2])
+    label_map = torch.tensor([7, 3, 5])
 
-    with pytest.raises(NotImplementedError, match="labels"):
-        run(cfg)
-    assert not (tmp_path / "runs").exists()
+    got = match_labels(label_map)(logits, None, labels)
+    expected = torch.nn.functional.cross_entropy(logits, label_map[labels])
+    assert torch.allclose(got, expected)
+    assert torch.allclose(match_labels(None)(logits, None, labels),
+                          torch.nn.functional.cross_entropy(logits, labels))
