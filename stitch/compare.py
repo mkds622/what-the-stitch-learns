@@ -109,6 +109,7 @@ They are therefore excluded, and the count that remains is reported alongside.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -352,6 +353,40 @@ def source_layer(paths: list[Path]) -> str:
             f"Comparing them would compare two depths")
 
     return next(iter(found))
+
+
+def target_layer(path: Path) -> str:
+    """The layer a run's coder writes into, from the run itself.
+
+    The last layer the run recorded: the one it read, for a coder rebuilding
+    its own input, and the other model's layer, for a coder writing into
+    another model.
+
+    Args:
+        path: a run directory or a checkpoint inside one.
+
+    Returns:
+        The layer key.
+
+    Raises:
+        ValueError: if the run recorded no layers.
+        FileNotFoundError: if a run recorded no scales.
+    """
+    keys = list(load_scales(path))
+    if not keys:
+        raise ValueError(f"{run_directory(path)} recorded no layers")
+    return keys[-1]
+
+
+def decoders_comparable(path_a: Path, path_b: Path) -> bool:
+    """Whether two runs' decoder columns live in one space.
+
+    They do when both coders write into the same layer: their columns are then
+    directions in that layer's activation, measured in the same coordinates.
+    Coders writing into different layers, or into different models, have
+    columns in spaces no one aligned, and a cosine between them means nothing.
+    """
+    return target_layer(path_a) == target_layer(path_b)
 
 
 def best_match(a: Tensor, b: Tensor, chunk: int = 1024) -> Tensor:
@@ -812,7 +847,8 @@ def from_grids(paths: list[Path], run_root: Path) -> list[Path]:
 def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
                  drop_dead: bool = True, keep_distribution: bool = False,
                  assign: bool = True, bands: int = 4,
-                 with_pairing: bool = False, soft: bool = False) -> dict:
+                 with_pairing: bool = False, soft: bool = False,
+                 decoder: bool = True) -> dict:
     """Two runs, read from disk and compared on both sides of the coder.
 
     The decoder reading is the one the unprefixed fields carry, and it is the
@@ -853,6 +889,10 @@ def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
         soft: also soft match the dictionaries, under ``soft_`` names, on both
             sides. Off by default: each solve is an exact linear program over
             the whole matrix, the slowest step here.
+        decoder: measure the decoder reading. Off for two runs whose decoders
+            write into different layers, where it has no meaning; see
+            :func:`decoders_comparable`. The record then carries the encoder
+            reading only.
 
     Returns:
         The similarity fields for the decoder, the same fields prefixed
@@ -865,7 +905,7 @@ def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
     a, info_a = sides_a["decoder"]
     b, info_b = sides_b["decoder"]
 
-    record = similarity(a, b, close, keep_distribution)
+    record = similarity(a, b, close, keep_distribution) if decoder else {}
 
     encoder_a = sides_a["encoder"][0]
     encoder_b = sides_b["encoder"][0]
@@ -878,16 +918,18 @@ def compare_runs(path_a: Path, path_b: Path, close: float = 0.9,
         # band both readings. Cut down by the mask the dictionary was loaded
         # under, or they would not line up with the columns that survived.
         frequencies = load_frequencies(path_a, info_a.get("alive"))
-        for key, value in assigned_similarity(a, b, close, keep_distribution,
-                                              frequencies, bands).items():
-            record[key] = value
+        if decoder:
+            for key, value in assigned_similarity(a, b, close, keep_distribution,
+                                                  frequencies, bands).items():
+                record[key] = value
         for key, value in assigned_similarity(encoder_a, encoder_b, close,
                                               keep_distribution, frequencies,
                                               bands, with_pairing).items():
             record[f"encoder_{key}"] = value
 
     if soft:
-        record.update(soft_similarity(a, b, close, keep_distribution))
+        if decoder:
+            record.update(soft_similarity(a, b, close, keep_distribution))
         for key, value in soft_similarity(encoder_a, encoder_b, close,
                                           keep_distribution).items():
             record[f"encoder_{key}"] = value
@@ -917,6 +959,53 @@ def same_configuration(record: dict) -> bool:
     if "a_group" in record and "b_group" in record:
         return record["a_group"] == record["b_group"]
     return group_of(record["a"]) == group_of(record["b"])
+
+
+def without_decoder(record: dict) -> dict:
+    """A record with its decoder reading taken out, everything else kept.
+
+    Every decoder field has an encoder twin under the ``encoder_`` prefix,
+    since :func:`compare_runs` measures the two readings with the same calls,
+    so a field is the decoder's exactly when its twin is there. A seed pair can
+    carry the decoder because its objective is compared, in the same call,
+    with one that writes into the same layer; summarised beside an objective
+    that writes elsewhere, it has to be read without it.
+    """
+    return {key: value for key, value in record.items()
+            if key in RECORD_FIELDS or f"encoder_{key}" not in record}
+
+
+#: What a record says about the runs rather than about either reading, kept
+#: by :func:`without_decoder` even where it has an ``encoder_`` twin.
+RECORD_FIELDS = ("a", "b", "a_group", "b_group", "a_kept", "b_kept", "width")
+
+
+def short_labels(labels: list[str]) -> dict[str, str]:
+    """Each configuration's name without the parts every one of them shares.
+
+    A configuration's name is its run name without the seed and hash,
+    ``case1-main-x16-topk``. Compared within one programme, every part but the
+    objective is shared, and the pair is better named ``case1_case3``. Parts
+    that differ are kept, so ``case3-main`` and ``case3-tuned`` stay apart.
+
+    Args:
+        labels: the configurations' names.
+
+    Returns:
+        Name to its short form. A name that would come out empty keeps its
+        full form.
+    """
+    split = [label.split("-") for label in labels]
+    width = min((len(parts) for parts in split), default=0)
+    shared = {position for position in range(width)
+              if len({parts[position] for parts in split}) == 1}
+    if len(labels) < 2:
+        shared = set()
+    out = {}
+    for label, parts in zip(labels, split):
+        kept = [part for position, part in enumerate(parts) if position not in shared]
+        out[label] = "-".join(kept) or label
+    return out
 
 
 def _group_from_params(path: Path) -> str:
@@ -1749,6 +1838,128 @@ def firing_correlation(coder_a, coder_b, batches, source_key: str, tokens: int |
 
 
 # ----------------------------------------------------------------------
+# the token stream, once
+#
+# Every pair's firing pass reads the same evaluation split through the same
+# backbone in the same order, so the backbone's output is the same every time.
+# Written once to disk and read back for each pair, it is computed once per
+# comparison instead of once per pair, and comparisons running side by side
+# read one copy of it.
+# ----------------------------------------------------------------------
+
+STREAM_MANIFEST = "stream.json"
+
+
+def write_stream(batches, folder: Path) -> int:
+    """Every batch of a stream, written to disk in order.
+
+    Each batch is written exactly as it arrived, every layer it carries in its
+    own dtype, so reading it back gives the same tensors in the same batches,
+    and anything accumulated batch by batch, such as the floor's shuffle within
+    each batch, comes out the same as reading the stream itself.
+
+    Args:
+        batches: the stream, usually one pass over the evaluation split.
+        folder: where to write it. Made if missing.
+
+    Returns:
+        How many batches were written.
+
+    Raises:
+        ValueError: if the stream produced nothing.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    count = 0
+    keys: list[str] = []
+    for batch in batches:
+        # Cloned so each file holds its own batch and not the larger tensor a
+        # batch may be a view into.
+        torch.save({key: value.detach().cpu().clone() for key, value in batch.items()},
+                   folder / f"batch_{count:06d}.pt")
+        keys = list(batch)
+        count += 1
+    if count == 0:
+        raise ValueError("the stream produced no batches")
+    (folder / STREAM_MANIFEST).write_text(json.dumps({"batches": count, "keys": keys}))
+    return count
+
+
+def read_stream(folder: Path):
+    """The batches :func:`write_stream` wrote, in the order it wrote them.
+
+    Memory-mapped, so comparisons reading the same files share one copy in
+    memory.
+
+    Raises:
+        FileNotFoundError: if nothing complete was written there.
+    """
+    folder = Path(folder)
+    manifest = folder / STREAM_MANIFEST
+    if not manifest.is_file():
+        raise FileNotFoundError(f"no complete stream under {folder}")
+    count = json.loads(manifest.read_text())["batches"]
+    for index in range(count):
+        yield torch.load(folder / f"batch_{index:06d}.pt", mmap=True,
+                         weights_only=True)
+
+
+# ----------------------------------------------------------------------
+# comparing pairs side by side
+# ----------------------------------------------------------------------
+
+#: Set in each worker process: the lock the firing passes share the device
+#: through.
+_DEVICE_LOCK = None
+
+
+def start_worker(lock) -> None:
+    """Each worker process: the shared device lock, and one thread.
+
+    numpy and torch each start one thread per core by default; a worker per
+    core, each starting a thread per core, would leave every core contended.
+    """
+    global _DEVICE_LOCK
+    _DEVICE_LOCK = lock
+    torch.set_num_threads(1)
+
+
+def compare_pair(task: dict) -> tuple[int, dict, dict | None]:
+    """One pair of runs, every reading asked for.
+
+    The same calls, with the same arguments, whether it runs in a worker or in
+    the main process, so the record does not depend on where it was made.
+
+    Returns:
+        The pair's index, its record, and the per-feature firing material when
+        this pair is the one its kind's feature figures are drawn from.
+    """
+    a, b = task["a"], task["b"]
+    record = compare_runs(a, b, task["close"], drop_dead=task["drop_dead"],
+                          keep_distribution=task["drawing"], assign=task["assigning"],
+                          bands=task["bands"], with_pairing=task["firing"],
+                          soft=task["softening"], decoder=task["decoder"])
+
+    detailed = None
+    if task["firing"]:
+        pairing = None
+        if task["assigning"] and "encoder_assigned_rows" in record:
+            pairing = (record["encoder_assigned_rows"],
+                       record["encoder_assigned_columns"])
+        record.update(compare_firing(
+            a, b, read_stream(task["stream"]), task["source_key"],
+            task["firing_tokens"], close=task["close"], binary=task["binary"],
+            bands=task["bands"], keep_distribution=task["drawing"],
+            assign=task["assigning"], null=task["null"], device=task["device"],
+            pairing=pairing, keep_detail=task["wanted"], soft=task["softening"],
+            cka=task["cka"], lock=_DEVICE_LOCK))
+        if task["wanted"]:
+            detailed = record.pop("firing_detail")
+
+    return task["index"], record, detailed
+
+
+# ----------------------------------------------------------------------
 # reading a score matrix
 #
 # The weight readings build their scores from two sets of directions, as a
@@ -1905,7 +2116,8 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
                    device: torch.device | str = "cpu",
                    pairing: tuple[Tensor, Tensor] | None = None,
                    keep_detail: bool = False, seed: int = 0,
-                   soft: bool = False, cka: bool = False) -> dict:
+                   soft: bool = False, cka: bool = False,
+                   lock=None) -> dict:
     """Two runs compared by what their features respond to.
 
     One stream feeds both coders, so every number here is measured on the same
@@ -1952,6 +2164,11 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
         cka: also measure linear CKA between the two coders' codes, as
             ``firing_cka``, and with ``null`` its floor, as
             ``firing_null_cka``, from the same shuffled order.
+        lock: held while the pass over the tokens runs, and released before
+            the pairings are solved. Comparisons running side by side share
+            the device through it, so only as many passes run at once as the
+            lock allows, while the solves, which run on the CPU, carry on in
+            parallel. None runs the pass without one.
 
     Returns:
         ``firing_`` fields mirroring the weight reading's, the
@@ -1968,10 +2185,19 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
     scale_a = load_scales(path_a)[source_key]
     scale_b = load_scales(path_b)[source_key]
 
-    measured = firing_correlation(coder_a, coder_b, batches, source_key, tokens,
-                                  scale_a=scale_a, scale_b=scale_b,
-                                  binary=binary, null=null, device=device,
-                                  seed=seed, cka=cka)
+    with lock if lock is not None else contextlib.nullcontext():
+        measured = firing_correlation(coder_a, coder_b, batches, source_key, tokens,
+                                      scale_a=scale_a, scale_b=scale_b,
+                                      binary=binary, null=null, device=device,
+                                      seed=seed, cka=cka)
+        # Everything the pass kept is already on the CPU. The coders and the
+        # matrices it built on the card go back to the card here, before the
+        # lock is released: PyTorch otherwise keeps freed memory reserved in
+        # this process, and a worker solving on the CPU would go on holding
+        # card memory the next pass needs.
+        del coder_a, coder_b
+        if torch.device(device).type == "cuda":
+            torch.cuda.empty_cache()
     scores = measured["correlation"]
 
     record = {f"firing_{key}": value for key, value in
@@ -2030,3 +2256,80 @@ def compare_firing(path_a: Path, path_b: Path, batches, source_key: str,
         "firing_width_b": int(scores.shape[1]),
     })
     return record
+
+# ----------------------------------------------------------------------
+# every pair of objectives at every depth, as one table
+# ----------------------------------------------------------------------
+
+#: Every chain a comparison summarises, as ``(key, reading, way of comparing)``.
+#: The key is where the chain sits in the summary; the decoder's best match is
+#: the summary itself, under ``decoder``.
+MEASURES = (
+    ("encoder", "encoder", "best match"),
+    ("encoder_assigned", "encoder", "one-to-one"),
+    ("encoder_soft", "encoder", "soft matching"),
+    ("firing", "firing", "best match"),
+    ("firing_assigned", "firing", "one-to-one"),
+    ("firing_soft", "firing", "soft matching"),
+    ("firing_cka", "firing", "linear CKA"),
+    ("decoder", "decoder", "best match"),
+    ("assigned", "decoder", "one-to-one"),
+    ("soft", "decoder", "soft matching"),
+)
+
+
+def chain_of(summary: dict, key: str) -> dict | None:
+    """One chain of a comparison's summary, None where it was not measured.
+
+    The decoder's chains count only where the comparison recorded that its
+    decoders share a space; a file written before that was recorded is read
+    as it always was.
+    """
+    if key in ("decoder", "assigned", "soft") and summary.get("decoder_comparable") is False:
+        return None
+    chain = summary if key == "decoder" else summary.get(key)
+    return chain if isinstance(chain, dict) else None
+
+
+def position_rows(comparisons: dict[str, dict[str, dict]],
+                  names: dict[str, str]) -> list[dict]:
+    """Every position every comparison holds, one row each.
+
+    Args:
+        comparisons: depth to pair to that pair's comparison summary.
+        names: each objective's full name, as the summaries carry it, to the
+            short one the rows use.
+
+    Returns:
+        One row per measure, depth, pair and ceiling: ``measure`` (the summary
+        key), ``depth``, ``pair`` (the two objectives), ``ceiling_of`` (the
+        objective whose seed repeats are the ceiling), ``position``,
+        ``across``, ``ceiling`` and ``floor``. A pair a measure does not apply
+        to, or whose position could not be worked out, has no row.
+    """
+    rows = []
+    for depth, pairs in comparisons.items():
+        for pair, summary in pairs.items():
+            for key, _, _ in MEASURES:
+                chain = chain_of(summary, key)
+                if not chain:
+                    continue
+                across = (chain.get("across") or {}).get("mean")
+                objectives = tuple(names.get(name, name) for name in (chain.get("within") or {}))
+                for name, entry in (chain.get("within") or {}).items():
+                    if not isinstance(entry, dict) or entry.get("position") is None:
+                        continue
+                    rows.append({
+                        "measure": key, "depth": depth, "pair": pair,
+                        "objectives": list(objectives),
+                        "ceiling_of": names.get(name, name),
+                        "position": entry["position"], "across": across,
+                        "ceiling": entry["mean"], "floor": chain.get("random"),
+                    })
+    return rows
+
+
+def depth_order(depth: str) -> float:
+    """Where a depth such as ``add_12`` sorts: by its number."""
+    digits = "".join(character for character in str(depth) if character.isdigit())
+    return float(digits) if digits else float("inf")

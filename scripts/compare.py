@@ -77,9 +77,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from stitch.compare import (                                          # noqa: E402
-    by_kind, compare_firing, compare_runs, detail, from_grids, group_of,
-    load_dictionary, pair_values, random_baseline, representatives,
-    same_configuration, shares, source_layer, summarise, write_comparison,
+    by_kind, compare_pair, detail, from_grids, group_of, load_dictionary,
+    pair_values, random_baseline, representatives, shares, short_labels,
+    source_layer, start_worker, summarise, target_layer, without_decoder,
+    write_comparison, write_stream,
 )
 
 log = logging.getLogger("compare")
@@ -335,7 +336,7 @@ def _draw_cka(directory: Path, chain: dict | None, records: list[dict],
 
 
 def _figures(directory: Path, summary: dict, records: list[dict],
-             pairs: list[tuple[Path, Path]], reading: str, assigning: bool,
+             pairs: list[tuple[Path, Path]], readings: list[str], assigning: bool,
              close: float, title: str | None,
              firing_detail: dict | None = None) -> None:
     """Draw every figure, one directory per way of comparing.
@@ -345,11 +346,10 @@ def _figures(directory: Path, summary: dict, records: list[dict],
         soft_matching/  <reading>/  firing/
         linear_cka/     firing/
 
-    ``<reading>`` is the weight reading ``--reading`` names. Only one is drawn:
-    between the two objectives the decoders write into different models'
-    spaces, so only the encoder means anything there, and the decoder is for
-    comparisons within one objective. A way of comparing or a reading that was
-    not measured gets no directory.
+    ``<reading>`` is each weight reading in ``readings``: the encoder always,
+    and the decoder where the two objectives write into the same layer, so
+    that their decoder columns live in one space. A way of comparing or a
+    reading that was not measured gets no directory.
 
     Each directory holds the figures that apply to it. The chain figures,
     distributions, summary, position and shares, are drawn wherever there is a
@@ -370,7 +370,9 @@ def _figures(directory: Path, summary: dict, records: list[dict],
     firing = "firing" in summary
 
     best = directory / MECHANISMS["best"]
-    _draw_chain(best / reading, _weights(summary, reading, "best"), None, close, title)
+    for reading in readings:
+        _draw_chain(best / reading, _weights(summary, reading, "best"), None,
+                    close, title)
     if firing:
         _draw_chain(best / "firing", summary["firing"], None, close, title)
 
@@ -378,18 +380,19 @@ def _figures(directory: Path, summary: dict, records: list[dict],
         paired = directory / MECHANISMS["assigned"]
 
         chosen = representatives(pairs, records)
-        detailed = {}
-        for kind, (path_a, path_b) in chosen.items():
-            log.info("reading features for the %s panels from %s and %s",
-                     kind, Path(path_a).name, Path(path_b).name)
-            detailed[kind] = detail(path_a, path_b, side=reading)
+        for reading in readings:
+            detailed = {}
+            for kind, (path_a, path_b) in chosen.items():
+                log.info("reading %s features for the %s panels from %s and %s",
+                         reading, kind, Path(path_a).name, Path(path_b).name)
+                detailed[kind] = detail(path_a, path_b, side=reading)
 
-        weight_bands = by_kind(
-            records, "assigned_by_frequency" if reading == "decoder"
-            else "encoder_assigned_by_frequency")
-        _draw_chain(paired / reading, _weights(summary, reading, "assigned"),
-                    weight_bands, close, title)
-        _draw_features(paired / reading, detailed or None, close, title)
+            weight_bands = by_kind(
+                records, "assigned_by_frequency" if reading == "decoder"
+                else "encoder_assigned_by_frequency")
+            _draw_chain(paired / reading, _weights(summary, reading, "assigned"),
+                        weight_bands, close, title)
+            _draw_features(paired / reading, detailed or None, close, title)
 
         if firing:
             _draw_chain(paired / "firing", summary["firing_assigned"],
@@ -399,12 +402,304 @@ def _figures(directory: Path, summary: dict, records: list[dict],
                         close, title)
 
     soft = directory / MECHANISMS["soft"]
-    _draw_chain(soft / reading, _weights(summary, reading, "soft"), None, close, title)
+    for reading in readings:
+        _draw_chain(soft / reading, _weights(summary, reading, "soft"), None,
+                    close, title)
     if firing:
         _draw_chain(soft / "firing", summary.get("firing_soft"), None, close, title)
 
     _draw_cka(directory / MECHANISMS["cka"] / "firing", summary.get("firing_cka"),
               records, title)
+
+
+# ----------------------------------------------------------------------
+# comparing every pair of runs
+# ----------------------------------------------------------------------
+
+def _run_pairs(tasks: list[dict], workers: int, gpu_slots: int) -> list:
+    """Every task, in parallel when asked, results in task order."""
+    results: list = [None] * len(tasks)
+
+    def logged(result) -> None:
+        index, record, _ = result
+        results[index] = result
+        done = sum(entry is not None for entry in results)
+        if "assigned_mean" in record:
+            decoder = f"decoder {record['mean']:.4f} best / {record['assigned_mean']:.4f} paired, "
+        elif "mean" in record:
+            decoder = f"decoder {record['mean']:.4f}, "
+        else:
+            decoder = ""
+        encoder = (f"encoder {record['encoder_mean']:.4f} best / "
+                   f"{record['encoder_assigned_mean']:.4f} paired"
+                   if "encoder_assigned_mean" in record
+                   else f"encoder {record['encoder_mean']:.4f}")
+        log.info("[%d/%d] %s vs %s: %s%s", done, len(tasks), record["a"], record["b"],
+                 decoder, encoder)
+
+    if workers <= 1:
+        for task in tasks:
+            logged(compare_pair(task))
+        return results
+
+    import multiprocessing
+    import os
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+
+    # Read by numpy and the BLAS libraries when a worker imports them, so set
+    # before the workers start; each worker is given one thread.
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[name] = "1"
+
+    context = multiprocessing.get_context("spawn")
+    lock = context.Semaphore(gpu_slots)
+    pool = ProcessPoolExecutor(max_workers=workers, mp_context=context,
+                               initializer=start_worker, initargs=(lock,))
+    try:
+        futures = [pool.submit(compare_pair, task) for task in tasks]
+        for future in as_completed(futures):
+            logged(future.result())
+    except BaseException:
+        # Interrupted, or a pair failed: every worker is stopped here, even in
+        # the middle of a solve, and nothing still queued is started. Left to
+        # the pool, shutting down would wait for every pair to finish first.
+        # The pool keeps its worker processes in a private attribute; there is
+        # no public way to stop them before Python 3.14.
+        workers_running = list((pool._processes or {}).values())
+        for process in workers_running:
+            process.terminate()
+        for process in workers_running:
+            process.join()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    return results
+
+
+def _subsets(groups: list[str]) -> list[tuple[str, ...]]:
+    """What is summarised: each pair of objectives, or the one objective given."""
+    if len(groups) == 1:
+        return [tuple(groups)]
+    return list(itertools.combinations(groups, 2))
+
+
+def _finish(args, directories: list[Path], records: list[dict],
+            pairs: list[tuple[Path, Path]], firing_detail: dict, decoder: bool,
+            out: Path, figures: Path | None, baselines: dict) -> None:
+    """The summary, file, report and figures of one set of runs.
+
+    Everything here reads the records it is given and nothing else, so a set
+    cut out of a larger comparison comes out exactly as a comparison of that
+    set alone would.
+
+    Args:
+        decoder: whether the decoder reading means anything here, which is
+            when every run writes into the same layer. Without it the decoder
+            chains are neither summarised, reported nor drawn.
+        baselines: random floors already measured in this execution, by the
+            size they were measured at, reused where a set needs the same one.
+    """
+    drawing = args.figure is not None or figures is not None
+    assigning = not args.no_assignment
+    softening = not args.no_soft
+
+    if not decoder:
+        records = [without_decoder(record) for record in records]
+
+    baseline = encoder_baseline = None
+    if not args.no_baseline:
+        # Measured at the size the comparisons actually used, which is the live
+        # count rather than the configured one. The floor rises with dictionary
+        # size, so taking it over the full dictionary would compare the runs
+        # against a floor belonging to a larger problem. Averaged over the runs
+        # being compared, since their live counts differ.
+        directions, info = load_dictionary(directories[0], drop_dead=not args.keep_dead)
+        kept = sorted(record[side] for record in records for side in ("a_kept", "b_kept"))
+        features = kept[len(kept) // 2] if kept else info["kept"]
+
+        def floor(width: int) -> dict:
+            key = (width, features)
+            if key not in baselines:
+                baselines[key] = random_baseline(width, features,
+                                                 keep_distribution=drawing,
+                                                 assign=assigning, soft=softening)
+                log.info("random dictionaries of %d live features in %d dimensions: %.4f",
+                         features, width, baselines[key]["mean"])
+            return baselines[key]
+
+        baseline = floor(directions.shape[0])
+
+        # The floor depends on the space and the number of directions in it,
+        # not on which side of the coder they came from, so it is the same
+        # number wherever the two widths agree.
+        encoder_width = records[0]["encoder_width"] if records else directions.shape[0]
+        encoder_baseline = (baseline if encoder_width == directions.shape[0]
+                            else floor(encoder_width))
+
+    summary = summarise(records, baseline if decoder else None)
+    summary["encoder"] = summarise(records, encoder_baseline, key="encoder_mean",
+                                   shape_key="encoder_histogram")
+    if args.firing:
+        # The same chain again, read off what the features responded to rather
+        # than off what they look for. Its floor is its own: a cosine floor
+        # between random directions says nothing about how well two unrelated
+        # firing patterns correlate.
+        summary["firing"] = summarise(
+            records, _firing_floor(records, "firing_null_mean",
+                                   "firing_null_histogram"),
+            key="firing_mean", shape_key="firing_histogram")
+        if assigning:
+            summary["firing_assigned"] = summarise(
+                records, _firing_floor(records),
+                key="firing_assigned_mean",
+                shape_key="firing_assigned_histogram")
+            summary["firing_along_weights"] = summarise(
+                records, None, key="firing_along_weights",
+                shape_key="firing_along_weights_histogram")
+        if softening:
+            summary["firing_soft"] = summarise(
+                records, _firing_floor(records, "firing_null_soft_mean",
+                                       "firing_null_soft_histogram"),
+                key="firing_soft_mean", shape_key="firing_soft_histogram")
+        if not args.no_cka:
+            # Its own chain: floor, ceilings and across number are all CKA.
+            # One number per pair, so there is no distribution to average.
+            summary["firing_cka"] = summarise(
+                records, _firing_floor(records, "firing_null_cka",
+                                       "firing_null_cka_histogram"),
+                key="firing_cka", shape_key="firing_cka_histogram")
+
+    if assigning:
+        # The same three-number chain, read off the one-to-one pairing. Kept
+        # as its own entry rather than folded in, because a floor, a ceiling
+        # and an across number only sit on one scale when all three come from
+        # the same pairing.
+        if decoder:
+            summary["assigned"] = summarise(
+                records, _assigned(baseline), key="assigned_mean",
+                shape_key="assigned_histogram")
+        summary["encoder_assigned"] = summarise(
+            records, _assigned(encoder_baseline), key="encoder_assigned_mean",
+            shape_key="encoder_assigned_histogram")
+
+    if softening:
+        # Soft matching, its own chain for the same reason: its floor, ceilings
+        # and across number are all soft matching scores.
+        if decoder:
+            summary["soft"] = summarise(records, _soft(baseline), key="soft_mean",
+                                        shape_key="soft_histogram")
+        summary["encoder_soft"] = summarise(
+            records, _soft(encoder_baseline), key="encoder_soft_mean",
+            shape_key="encoder_soft_histogram")
+    summary["decoder_comparable"] = decoder
+    write_comparison(records, summary, out)
+
+    def report(heading: str, chain: dict) -> None:
+        print(f"\n{heading}")
+
+        floor = chain.get("random")
+        if isinstance(floor, float):
+            print(f"{'random':>20}  {floor:.4f}")
+
+        # One ceiling per objective. How alike two dictionaries are when
+        # nothing about the task changed belongs to that objective, and the
+        # two do not agree on it, so there is no single ceiling to report.
+        for name, entry in (chain.get("within") or {}).items():
+            if isinstance(entry, dict) and entry.get("n"):
+                print(f"{name:>20}  {entry['mean']:.4f}  "
+                      f"+/- {entry['std']:.4f}  over {entry['n']} pairs")
+
+        across = chain.get("across")
+        if isinstance(across, dict) and across.get("n"):
+            print(f"{'across':>20}  {across['mean']:.4f}  "
+                  f"+/- {across['std']:.4f}  over {across['n']} pairs")
+
+        for name, entry in (chain.get("within") or {}).items():
+            if isinstance(entry, dict) and "position" in entry:
+                print(f"across sits {entry['position']:.0%} of the way from "
+                      f"random to a seed repeat of {name}")
+
+    print(f"\n=== {out}")
+    if decoder:
+        report("decoder, what a feature writes out", summary)
+    report("encoder, what a feature looks for", summary["encoder"])
+
+    if assigning:
+        if decoder:
+            report("decoder, one-to-one pairing", summary["assigned"])
+        report("encoder, one-to-one pairing", summary["encoder_assigned"])
+
+        bands = by_kind(records, "encoder_assigned_by_frequency")
+        if bands:
+            print("\nencoder, one-to-one, by firing frequency (rarest band first)")
+            for name, values in bands.items():
+                print(f"{name:>20}  "
+                      + "  ".join(f"{value:.4f}" for value in values))
+            print("A gap present in every band is a difference in what was "
+                  "learned.\nA gap only in the rare bands is a difference in "
+                  "how heavily the\ndictionary was used.")
+
+    if softening:
+        if decoder:
+            report("decoder, soft matching", summary["soft"])
+        report("encoder, soft matching", summary["encoder_soft"])
+
+    if args.firing:
+        report("firing, what a feature responds to", summary["firing"])
+        if assigning:
+            report("firing, one-to-one pairing", summary["firing_assigned"])
+            along = summary["firing_along_weights"]
+            print("\nfiring along the encoder pairing")
+            # Read the same way every other reading is read: the ceilings sit
+            # under "within", one per objective, and only the comparison is a
+            # single number.
+            for name, entry in (along.get("within") or {}).items():
+                if isinstance(entry, dict) and entry.get("n"):
+                    print(f"{name:>20}  {entry['mean']:.4f}  "
+                          f"+/- {entry['std']:.4f}  over {entry['n']} pairs")
+            across = along.get("across")
+            if isinstance(across, dict) and across.get("n"):
+                print(f"{'across':>20}  {across['mean']:.4f}  "
+                      f"+/- {across['std']:.4f}  over {across['n']} pairs")
+            print("How alike the features paired by direction actually behave.\n"
+                  "Far below the firing pairing's own number means the\n"
+                  "directions paired features that do not fire together.")
+        if softening:
+            report("firing, soft matching", summary["firing_soft"])
+        if not args.no_cka:
+            report("firing, linear CKA", summary["firing_cka"])
+
+    if decoder:
+        print("\nThe decoder reading is included: every run here writes into the\n"
+              "same layer, so their decoder columns live in one space.")
+    else:
+        print("\nOnly the encoder reading is comparable here: the two objectives\n"
+              "write into different layers, so their decoders live in different\n"
+              "spaces.")
+    print("The firing reading is comparable either way: it describes what a\n"
+          "coder did, not the space it did it in.")
+
+    readings = ["encoder", "decoder"] if decoder else ["encoder"]
+    if args.reading is not None:
+        if args.reading in readings:
+            readings = [args.reading]
+        else:
+            log.warning("the %s reading is not comparable for %s, drawing the "
+                        "encoder", args.reading, out)
+            readings = ["encoder"]
+
+    if args.figure is not None:
+        from stitch.plots import plot_comparison
+        drawn = summary if readings[0] == "decoder" else summary["encoder"]
+        plot_comparison(drawn, args.figure, title=args.title)
+        print(f"figure written to {args.figure}, drawn from the {readings[0]}")
+
+    if figures is not None:
+        _figures(figures, summary, records, pairs, readings, assigning,
+                 args.close, args.title, firing_detail)
+        print(f"figures written to {figures}, one directory per way of "
+              f"comparing, the weights drawn from the {' and '.join(readings)}"
+              + (" and the firing beside them" if args.firing else ""))
 
 
 def main(argv=None) -> int:
@@ -418,7 +713,10 @@ def main(argv=None) -> int:
                              "is the only reliable way to pick out one grid's runs")
     parser.add_argument("--run-root", type=Path, default=Path("runs"),
                         help="where run directories live, with --from-grid")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True,
+                        help="the comparison file. With runs of more than two "
+                             "objectives, a directory, holding one file per "
+                             "pair of objectives")
     parser.add_argument("--close", type=float, default=0.9,
                         help="cosine above which two features count as the same")
     parser.add_argument("--keep-dead", action="store_true",
@@ -471,24 +769,38 @@ def main(argv=None) -> int:
                         help="how many firing-frequency bands to split the "
                              "one-to-one scores into, rarest first")
     parser.add_argument("--figure", type=Path, default=None,
-                        help="also draw the combined comparison figure here")
+                        help="also draw the combined comparison figure here. "
+                             "Two objectives or one only")
     parser.add_argument("--figures", type=Path, default=None, metavar="DIR",
                         help="also draw every figure into this directory, one "
                              "directory per way of comparing and one per "
-                             "reading inside it. The one-to-one weight figures "
-                             "that draw individual features read them back out "
-                             "of the checkpoints of one pair of runs of each "
-                             "kind, so they can only be drawn while those "
-                             "checkpoints are still on disk")
+                             "reading inside it. With more than two objectives, "
+                             "one directory per pair of objectives first. The "
+                             "one-to-one weight figures that draw individual "
+                             "features read them back out of the checkpoints "
+                             "of one pair of runs of each kind, so they can "
+                             "only be drawn while those checkpoints are still "
+                             "on disk")
     parser.add_argument("--title", default=None,
                         help="heading for the figure, usually which depth this is")
-    parser.add_argument("--reading", choices=("decoder", "encoder"), default="decoder",
-                        help="which reading the figure draws. Both are always "
-                             "measured and written out; this picks the one the "
-                             "picture is of. Use encoder for any comparison "
-                             "between the two objectives, where the decoders "
-                             "live in different models' spaces and their "
-                             "similarity means nothing")
+    parser.add_argument("--reading", choices=("decoder", "encoder"), default=None,
+                        help="which weight reading the figures draw. Unset, the "
+                             "encoder always and the decoder wherever the runs "
+                             "compared write into the same layer, the only "
+                             "place their decoder columns share a space")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="pairs of runs compared at once, each in its own "
+                             "process with one thread. The pairings are solved "
+                             "on the CPU, one core each, so this is bounded by "
+                             "the free cores")
+    parser.add_argument("--gpu-slots", type=int, default=4, dest="gpu_slots",
+                        help="with --firing and several workers, how many "
+                             "firing passes may use the device at once")
+    parser.add_argument("--cache-dir", type=Path, default=Path("cache"),
+                        dest="cache_dir",
+                        help="with --firing, where the evaluation stream is "
+                             "written once for every pair to read, in a folder "
+                             "of this execution's own deleted when it ends")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -503,258 +815,128 @@ def main(argv=None) -> int:
 
     directories = (from_grids(args.from_grid, args.run_root) if args.from_grid
                    else expand(args.runs))
-    log.info("comparing %d runs, %d pairs",
-             len(directories), len(directories) * (len(directories) - 1) // 2)
+
+    # Each run's objective, as the identity the seed repeats share, in the
+    # order the runs were given.
+    group = {directory: group_of(directory) for directory in directories}
+    groups = list(dict.fromkeys(group[directory] for directory in directories))
+    names = {key: group_of(next(d.name for d in directories if group[d] == key))
+             for key in groups}
+    short = short_labels([names[key] for key in groups])
+    several = len(groups) > 2
+    if several and args.figure is not None:
+        raise SystemExit("--figure draws one comparison; with more than two "
+                         "objectives use --figures")
+
+    # Whether two objectives' decoders share a space, from the layer each run
+    # writes into. Every run of one objective writes into the same one.
+    writes = {key: target_layer(next(d for d in directories if group[d] == key))
+              for key in groups}
+
+    def comparable(one: str, two: str) -> bool:
+        return writes[one] == writes[two]
+
+    pairs = list(itertools.combinations(directories, 2))
+    log.info("comparing %d runs of %d objectives, %d pairs, %d at a time",
+             len(directories), len(groups), len(pairs), max(1, args.workers))
 
     drawing = args.figure is not None or args.figures is not None
-
     assigning = not args.no_assignment
     softening = not args.no_soft
 
-    # Kept alongside the records, in the same order, because the figures that
-    # draw features need the run directories back and a record carries only
-    # the names.
-    pairs = list(itertools.combinations(directories, 2))
+    def kind(path_a: Path, path_b: Path) -> tuple:
+        one, two = group[path_a], group[path_b]
+        if one == two:
+            return ("within", one)
+        return ("across",) + tuple(sorted((one, two), key=groups.index))
 
-    source = source_key = None
-    if args.firing:
-        # The depth these runs trained at, taken from the runs. Every layer in
-        # the model is the same width, so a comparison pointed at the wrong
-        # depth would run and produce numbers that look like an answer.
-        source_key = source_layer(directories)
+    def decoder_needed(path_a: Path, path_b: Path) -> bool:
+        # A seed pair's decoder is a ceiling, needed wherever its objective is
+        # compared with one writing into the same layer.
+        one, two = group[path_a], group[path_b]
+        if one == two:
+            return len(groups) == 1 or any(comparable(one, other)
+                                           for other in groups if other != one)
+        return comparable(one, two)
 
-        # Built once. The backbone is the expensive part of this and it is the
-        # same backbone for every pair, since every run here reads the same
-        # layer of the same model.
-        source = _activations(args.config, source_key, args.device)
-        log.info("firing comparison reads %s over %s on %s", source_key,
-                 "the whole evaluation split" if args.firing_tokens is None
-                 else f"{args.firing_tokens} tokens", args.device)
+    # The per-feature firing figures draw the first pair of each kind, decided
+    # here by order, so it is the same pair however the work is scheduled.
+    wanted: set[int] = set()
+    if args.firing and drawing and assigning:
+        seen_kinds: set[tuple] = set()
+        for index, (path_a, path_b) in enumerate(pairs):
+            if kind(path_a, path_b) not in seen_kinds:
+                seen_kinds.add(kind(path_a, path_b))
+                wanted.add(index)
 
-    # The per-feature firing figures draw one pair of each kind. Which pair
-    # that is is decided here, as the loop reaches it, so the material can be
-    # taken out of the correlation matrix while it is still in hand rather
-    # than by running the whole pass again later.
-    firing_detail: dict[str, dict] = {}
+    import torch
 
-    records = []
-    for a, b in pairs:
-        record = compare_runs(a, b, args.close, drop_dead=not args.keep_dead,
-                              keep_distribution=drawing, assign=assigning,
-                              bands=args.bands, with_pairing=args.firing,
-                              soft=softening)
+    from stitch.activations import execution_cache_scope
 
+    with execution_cache_scope() as scope:
+        stream = source_key = None
         if args.firing:
-            # Keyed the same way the weight figures are, so each objective's
-            # own seed pair gets a panel. Keyed on two kinds it would draw
-            # whichever objective sorts first and never the other.
-            kind = (group_of(record["a"]) if same_configuration(record)
-                    else "across")
-            wanted = drawing and assigning and kind not in firing_detail
-            # Fed the pairing the encoders just produced, so the firing
-            # reading can also say whether the features matched by direction
-            # behave alike, which is the one thing the weights cannot check
-            # about themselves.
-            pairing = None
-            if assigning and "encoder_assigned_rows" in record:
-                pairing = (record["encoder_assigned_rows"],
-                           record["encoder_assigned_columns"])
-            record.update(compare_firing(
-                a, b, source.single_pass(), source_key, args.firing_tokens,
-                close=args.close, binary=args.firing_binary, bands=args.bands,
-                keep_distribution=drawing, assign=assigning,
-                null=not args.no_firing_null, device=args.device,
-                pairing=pairing, keep_detail=wanted, soft=softening,
-                cka=not args.no_cka))
+            # The depth these runs trained at, taken from the runs. Every layer
+            # in the model is the same width, so a comparison pointed at the
+            # wrong depth would run and produce numbers that look like an
+            # answer.
+            source_key = source_layer(directories)
 
-            if wanted:
-                log.info("keeping the firing panel for %s from %s and %s",
-                         kind, Path(a).name, Path(b).name)
-                firing_detail[kind] = record.pop("firing_detail")
+            # The backbone runs once, over the whole split, and every pair
+            # reads what it produced.
+            source = _activations(args.config, source_key, args.device)
+            stream = scope.folder(args.cache_dir) / "stream"
+            count = write_stream(source.single_pass(), stream)
+            del source
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            log.info("firing comparison reads %s over %s on %s, %d batches written once",
+                     source_key, "the whole evaluation split" if args.firing_tokens is None
+                     else f"{args.firing_tokens} tokens", args.device, count)
 
-        records.append(record)
-        if assigning:
-            log.info("%s vs %s: decoder %.4f best / %.4f paired, "
-                     "encoder %.4f best / %.4f paired",
-                     record["a"], record["b"], record["mean"],
-                     record["assigned_mean"], record["encoder_mean"],
-                     record["encoder_assigned_mean"])
+        tasks = [{
+            "index": index, "a": path_a, "b": path_b, "close": args.close,
+            "drop_dead": not args.keep_dead, "drawing": drawing,
+            "assigning": assigning, "softening": softening, "bands": args.bands,
+            "decoder": decoder_needed(path_a, path_b), "firing": args.firing,
+            "stream": stream, "source_key": source_key,
+            "firing_tokens": args.firing_tokens, "binary": args.firing_binary,
+            "null": not args.no_firing_null, "device": args.device,
+            "wanted": index in wanted, "cka": not args.no_cka,
+        } for index, (path_a, path_b) in enumerate(pairs)]
+
+        results = _run_pairs(tasks, args.workers, args.gpu_slots)
+
+    records = [record for _, record, _ in results]
+    details = {kind(*pairs[index]): detailed for index, _, detailed in results
+               if detailed is not None}
+
+    baselines: dict = {}
+    for subset in _subsets(groups):
+        chosen = [index for index, (path_a, path_b) in enumerate(pairs)
+                  if group[path_a] in subset and group[path_b] in subset]
+        sub_directories = [d for d in directories if group[d] in subset]
+        decoder = len(subset) == 1 or comparable(*subset)
+
+        # Keyed the way the weight figures key their panels: each objective's
+        # seed pair under its name, the comparison under "across".
+        firing_detail = {}
+        for key, detailed in details.items():
+            if key[0] == "within" and key[1] in subset:
+                firing_detail[names[key[1]]] = detailed
+            elif key[0] == "across" and set(key[1:]) == set(subset):
+                firing_detail["across"] = detailed
+
+        if several:
+            label = "_".join(short[names[key]] for key in subset)
+            out = args.out / f"{label}.json"
+            figures = None if args.figures is None else args.figures / label
         else:
-            log.info("%s vs %s: decoder %.4f, encoder %.4f", record["a"], record["b"],
-                     record["mean"], record["encoder_mean"])
+            out, figures = args.out, args.figures
 
-    baseline = encoder_baseline = None
-    if not args.no_baseline:
-        # Measured at the size the comparisons actually used, which is the live
-        # count rather than the configured one. The floor rises with dictionary
-        # size, so taking it over the full dictionary would compare the runs
-        # against a floor belonging to a larger problem. Averaged over the runs
-        # being compared, since their live counts differ.
-        directions, info = load_dictionary(directories[0], drop_dead=not args.keep_dead)
-        kept = sorted(record[side] for record in records for side in ("a_kept", "b_kept"))
-        features = kept[len(kept) // 2] if kept else info["kept"]
-
-        baseline = random_baseline(directions.shape[0], features,
-                                   keep_distribution=drawing, assign=assigning,
-                                   soft=softening)
-        log.info("random dictionaries of %d live features: %.4f",
-                 features, baseline["mean"])
-
-        # The floor depends on the space and the number of directions in it,
-        # not on which side of the coder they came from, so it is the same
-        # number wherever the two widths agree. Measured separately anyway,
-        # because the two widths are only guaranteed to agree when a coder
-        # reproduces its own input.
-        encoder_width = records[0]["encoder_width"] if records else directions.shape[0]
-        encoder_baseline = (baseline if encoder_width == directions.shape[0]
-                            else random_baseline(encoder_width, features,
-                                                 keep_distribution=drawing,
-                                                 assign=assigning, soft=softening))
-
-    summary = summarise(records, baseline)
-    summary["encoder"] = summarise(records, encoder_baseline, key="encoder_mean",
-                                   shape_key="encoder_histogram")
-    if args.firing:
-        # The same chain again, read off what the features responded to rather
-        # than off what they look for. Its floor is its own: a cosine floor
-        # between random directions says nothing about how well two unrelated
-        # firing patterns correlate.
-        summary["firing"] = summarise(
-            records, _firing_floor(records, "firing_null_mean",
-                                   "firing_null_histogram"),
-            key="firing_mean", shape_key="firing_histogram")
-        if assigning:
-            summary["firing_assigned"] = summarise(
-                records, _firing_floor(records),
-                key="firing_assigned_mean",
-                shape_key="firing_assigned_histogram")
-            summary["firing_along_weights"] = summarise(
-                records, None, key="firing_along_weights",
-                shape_key="firing_along_weights_histogram")
-        if softening:
-            summary["firing_soft"] = summarise(
-                records, _firing_floor(records, "firing_null_soft_mean",
-                                       "firing_null_soft_histogram"),
-                key="firing_soft_mean", shape_key="firing_soft_histogram")
-        if not args.no_cka:
-            # Its own chain: floor, ceilings and across number are all CKA.
-            # One number per pair, so there is no distribution to average.
-            summary["firing_cka"] = summarise(
-                records, _firing_floor(records, "firing_null_cka",
-                                       "firing_null_cka_histogram"),
-                key="firing_cka", shape_key="firing_cka_histogram")
-
-    if assigning:
-        # The same three-number chain, read off the one-to-one pairing. Kept
-        # as its own entry rather than folded in, because a floor, a ceiling
-        # and an across number only sit on one scale when all three come from
-        # the same pairing.
-        summary["assigned"] = summarise(
-            records, _assigned(baseline), key="assigned_mean",
-            shape_key="assigned_histogram")
-        summary["encoder_assigned"] = summarise(
-            records, _assigned(encoder_baseline), key="encoder_assigned_mean",
-            shape_key="encoder_assigned_histogram")
-
-    if softening:
-        # Soft matching, its own chain for the same reason: its floor, ceilings
-        # and across number are all soft matching scores.
-        summary["soft"] = summarise(records, _soft(baseline), key="soft_mean",
-                                    shape_key="soft_histogram")
-        summary["encoder_soft"] = summarise(
-            records, _soft(encoder_baseline), key="encoder_soft_mean",
-            shape_key="encoder_soft_histogram")
-    write_comparison(records, summary, args.out)
-
-    def report(heading: str, chain: dict) -> None:
-        print(f"\n{heading}")
-
-        floor = chain.get("random")
-        if isinstance(floor, float):
-            print(f"{'random':>20}  {floor:.4f}")
-
-        # One ceiling per objective. How alike two dictionaries are when
-        # nothing about the task changed belongs to that objective, and the
-        # two do not agree on it, so there is no single ceiling to report.
-        for name, entry in (chain.get("within") or {}).items():
-            if isinstance(entry, dict) and entry.get("n"):
-                print(f"{name:>20}  {entry['mean']:.4f}  "
-                      f"+/- {entry['std']:.4f}  over {entry['n']} pairs")
-
-        across = chain.get("across")
-        if isinstance(across, dict) and across.get("n"):
-            print(f"{'across':>20}  {across['mean']:.4f}  "
-                  f"+/- {across['std']:.4f}  over {across['n']} pairs")
-
-        for name, entry in (chain.get("within") or {}).items():
-            if isinstance(entry, dict) and "position" in entry:
-                print(f"across sits {entry['position']:.0%} of the way from "
-                      f"random to a seed repeat of {name}")
-
-    report("decoder, what a feature writes out", summary)
-    report("encoder, what a feature looks for", summary["encoder"])
-
-    if assigning:
-        report("decoder, one-to-one pairing", summary["assigned"])
-        report("encoder, one-to-one pairing", summary["encoder_assigned"])
-
-        bands = by_kind(records, "encoder_assigned_by_frequency")
-        if bands:
-            print("\nencoder, one-to-one, by firing frequency (rarest band first)")
-            for name, values in bands.items():
-                print(f"{name:>20}  "
-                      + "  ".join(f"{value:.4f}" for value in values))
-            print("A gap present in every band is a difference in what was "
-                  "learned.\nA gap only in the rare bands is a difference in "
-                  "how heavily the\ndictionary was used.")
-
-    if softening:
-        report("decoder, soft matching", summary["soft"])
-        report("encoder, soft matching", summary["encoder_soft"])
-
-    if args.firing:
-        report("firing, what a feature responds to", summary["firing"])
-        if assigning:
-            report("firing, one-to-one pairing", summary["firing_assigned"])
-            along = summary["firing_along_weights"]
-            print("\nfiring along the encoder pairing")
-            # Read the same way every other reading is read: the ceilings sit
-            # under "within", one per objective, and only the comparison is a
-            # single number. Treating "within" as one entry prints nothing for
-            # it, since a dictionary of objectives carries no count of its own.
-            for name, entry in (along.get("within") or {}).items():
-                if isinstance(entry, dict) and entry.get("n"):
-                    print(f"{name:>20}  {entry['mean']:.4f}  "
-                          f"+/- {entry['std']:.4f}  over {entry['n']} pairs")
-            across = along.get("across")
-            if isinstance(across, dict) and across.get("n"):
-                print(f"{'across':>20}  {across['mean']:.4f}  "
-                      f"+/- {across['std']:.4f}  over {across['n']} pairs")
-            print("How alike the features paired by direction actually behave.\n"
-                  "Far below the firing pairing's own number means the\n"
-                  "directions paired features that do not fire together.")
-        if softening:
-            report("firing, soft matching", summary["firing_soft"])
-        if not args.no_cka:
-            report("firing, linear CKA", summary["firing_cka"])
-
-    print("\nOnly the encoder reading is comparable across the two objectives:\n"
-          "the decoders write into different models' spaces.\n"
-          "The firing reading is comparable either way: it describes what a\n"
-          "coder did, not the space it did it in.")
-
-    if args.figure is not None:
-        from stitch.plots import plot_comparison
-        drawn = summary if args.reading == "decoder" else summary["encoder"]
-        plot_comparison(drawn, args.figure, title=args.title)
-        print(f"figure written to {args.figure}, drawn from the {args.reading}")
-
-    if args.figures is not None:
-        _figures(args.figures, summary, records, pairs, args.reading, assigning,
-                 args.close, args.title, firing_detail)
-        print(f"figures written to {args.figures}, one directory per way of "
-              f"comparing, the weights drawn from the {args.reading}"
-              + (" and the firing beside them" if args.firing else ""))
+        _finish(args, sub_directories, [dict(records[i]) for i in chosen],
+                [pairs[i] for i in chosen], firing_detail, decoder, out,
+                figures, baselines)
     return 0
 
 

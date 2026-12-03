@@ -1116,3 +1116,38 @@ def test_a_pair_values_figure_with_nothing_raises(tmp_path):
     from stitch.plots import plot_pair_values
     with pytest.raises(ValueError, match="nothing to plot"):
         plot_pair_values({}, tmp_path / "none.png")
+
+# ----------------------------------------------------------------------
+# every pair of objectives at every depth
+# ----------------------------------------------------------------------
+
+def position_row(pair, depth, ceiling_of, position, measure="encoder_assigned"):
+    one, two = pair.split("_")
+    return {"measure": measure, "depth": depth, "pair": pair, "objectives": [one, two],
+            "ceiling_of": ceiling_of, "position": position, "across": 0.4,
+            "ceiling": 0.6, "floor": 0.2}
+
+
+def test_positions_by_depth_draw_one_band_per_pair(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_positions_by_depth
+    rows = [position_row(pair, depth, pair.split("_")[side], 0.3 + 0.1 * side)
+            for pair in ("case1_case2", "case2_case3")
+            for depth in ("add_4", "add_12") for side in (0, 1)]
+    assert plot_positions_by_depth(rows, ["add_4", "add_12"], tmp_path / "f.png").is_file()
+
+
+def test_positions_by_depth_refuse_nothing(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_positions_by_depth
+    with pytest.raises(ValueError):
+        plot_positions_by_depth([], ["add_4"], tmp_path / "f.png")
+
+
+def test_position_matrices_draw_one_panel_per_depth(tmp_path):
+    pytest.importorskip("matplotlib")
+    from stitch.plots import plot_position_matrices
+    rows = [position_row("case1_case2", depth, ceiling, 0.5)
+            for depth in ("add_4", "add_12") for ceiling in ("case1", "case2")]
+    assert plot_position_matrices(rows, ["case1", "case2", "case3"], ["add_4", "add_12"],
+                                  tmp_path / "m.png").is_file()

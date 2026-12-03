@@ -1547,3 +1547,167 @@ def plot_frequency_bands(bands: dict[str, list[float]], path: Path,
                 "dictionary was used.",
                 ha="center", fontsize=10, color="#5f6368")
     return _figure_out(figure, path)
+
+# ----------------------------------------------------------------------
+# every pair of objectives at every depth
+# ----------------------------------------------------------------------
+
+#: The way of comparing and reading behind each summary key, for titles.
+_MEASURE_TITLES = {
+    "encoder": "encoder, best match",
+    "encoder_assigned": "encoder, one-to-one",
+    "encoder_soft": "encoder, soft matching",
+    "firing": "firing, best match",
+    "firing_assigned": "firing, one-to-one",
+    "firing_soft": "firing, soft matching",
+    "firing_cka": "firing, linear CKA",
+    "decoder": "decoder, best match",
+    "assigned": "decoder, one-to-one",
+    "soft": "decoder, soft matching",
+}
+
+
+def measure_title(key: str) -> str:
+    """A measure's summary key as a reader names it."""
+    return _MEASURE_TITLES.get(key, key)
+
+
+def plot_positions_by_depth(rows: list[dict], depths: list[str], path: Path,
+                            title: str | None = None) -> Path:
+    """One measure, every pair of objectives, every depth, in one frame.
+
+    Each pair is a band across the depths. Its two edges are where the pair's
+    comparison sits against each of its two objectives' seed repeats, since
+    each objective has its own ceiling; the band is how far apart those two
+    readings are, and the line through it their mean. At 0 the two objectives'
+    dictionaries have no more in common than random ones, at 1 as much as two
+    runs of one objective.
+
+    Args:
+        rows: :func:`stitch.compare.position_rows`, for one measure.
+        depths: the depths, in the order they are drawn.
+        path: where the image goes.
+        title: a heading, usually the measure.
+
+    Raises:
+        ValueError: if there is nothing to draw.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pairs = list(dict.fromkeys(row["pair"] for row in rows))
+    if not pairs:
+        raise ValueError("nothing to plot: no positions")
+
+    figure, axis = plt.subplots(figsize=(9.5, 5.5))
+    positions = range(len(depths))
+    palette = plt.get_cmap("tab10")
+
+    for index, pair in enumerate(pairs):
+        low, high, middle, at = [], [], [], []
+        for place, depth in zip(positions, depths):
+            values = [row["position"] for row in rows
+                      if row["pair"] == pair and row["depth"] == depth]
+            if not values:
+                continue
+            low.append(min(values))
+            high.append(max(values))
+            middle.append(sum(values) / len(values))
+            at.append(place)
+        if not at:
+            continue
+        colour = palette(index % 10)
+        axis.fill_between(at, low, high, color=colour, alpha=0.22, linewidth=0)
+        axis.plot(at, middle, "-o", color=colour, linewidth=2.2, markersize=6,
+                  label=pair.replace("_", " – "))
+
+    axis.axhline(0, color="#9aa0a6", linestyle="--", linewidth=1)
+    axis.axhline(1, color="#9aa0a6", linestyle="--", linewidth=1)
+    axis.text(len(depths) - 0.5, 0, " random", va="center", fontsize=9, color="#5f6368")
+    axis.text(len(depths) - 0.5, 1, " seed repeat", va="center", fontsize=9,
+              color="#5f6368")
+    axis.set_xticks(list(positions))
+    axis.set_xticklabels(depths)
+    axis.set_xlim(-0.3, len(depths) - 0.7)
+    axis.set_xlabel("cut point")
+    axis.set_ylabel("position between random (0) and a seed repeat (1)")
+    axis.grid(axis="y", alpha=0.25)
+    axis.set_axisbelow(True)
+    for side in ("top", "right"):
+        axis.spines[side].set_visible(False)
+    axis.legend(frameon=False, fontsize=9, loc="center left", bbox_to_anchor=(1.08, 0.5))
+    axis.set_title(title or "Position by depth", fontsize=13, pad=12)
+    figure.text(0.5, -0.04,
+                "Each band spans the pair's position against each of its two "
+                "objectives' seed repeats; the line is their mean.",
+                ha="center", fontsize=9, color="#5f6368")
+    return _figure_out(figure, path)
+
+
+def plot_position_matrices(rows: list[dict], objectives: list[str],
+                           depths: list[str], path: Path,
+                           title: str | None = None) -> Path:
+    """One measure as a matrix of objectives at each depth, side by side.
+
+    Row is the objective whose seed repeats set the ceiling, column the
+    objective compared with it, and the cell where their comparison sits
+    between random (0) and that ceiling (1). The diagonal is a seed repeat
+    against itself, 1 by definition, for each objective the measure was read
+    on. A pair the measure does not apply to,
+    such as a decoder reading between objectives writing into different
+    models, is left blank.
+
+    Raises:
+        ValueError: if there is nothing to draw.
+    """
+    import math
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if not rows:
+        raise ValueError("nothing to plot: no positions")
+
+    count = len(objectives)
+    figure, axes = plt.subplots(1, len(depths), figsize=(3.6 * len(depths) + 1, 4.2),
+                                squeeze=False)
+    image = None
+    for axis, depth in zip(axes[0], depths):
+        grid = [[math.nan] * count for _ in range(count)]
+        for row in rows:
+            if row["depth"] != depth or row["ceiling_of"] not in objectives:
+                continue
+            others = [name for name in row["objectives"] if name != row["ceiling_of"]]
+            if len(others) != 1 or others[0] not in objectives:
+                continue
+            grid[objectives.index(row["ceiling_of"])][objectives.index(others[0])] = \
+                row["position"]
+        # A seed repeat against itself, for each objective this measure was
+        # read on at this depth; one it was not read on stays blank.
+        measured = {name for row in rows if row["depth"] == depth
+                    for name in row["objectives"]}
+        for index, name in enumerate(objectives):
+            if name in measured:
+                grid[index][index] = 1.0
+
+        image = axis.imshow(grid, cmap="viridis", vmin=0, vmax=1)
+        for r in range(count):
+            for c in range(count):
+                value = grid[r][c]
+                if math.isnan(value):
+                    axis.text(c, r, "–", ha="center", va="center", color="#5f6368")
+                else:
+                    axis.text(c, r, f"{value:.2f}", ha="center", va="center", fontsize=9,
+                              color="white" if value < 0.6 else "black")
+        axis.set_xticks(range(count))
+        axis.set_yticks(range(count))
+        axis.set_xticklabels(objectives, fontsize=9)
+        axis.set_yticklabels(objectives, fontsize=9)
+        axis.set_title(depth, fontsize=11)
+    axes[0][0].set_ylabel("ceiling from this objective's seed repeats")
+    figure.colorbar(image, ax=axes[0].tolist(), fraction=0.025, pad=0.02,
+                    label="position between random (0) and a seed repeat (1)")
+    figure.suptitle(title or "Position by pair of objectives", fontsize=13)
+    return _figure_out(figure, path)
