@@ -4,8 +4,8 @@
 Run before committing a training budget to any depth. What the ranking means
 is in ``stitch/sweep.py``.
 
-    python scripts/sweep.py --config configs/case2.yaml
-    python scripts/sweep.py --config configs/case2.yaml --set sweep.fit_tokens=100000
+    python scripts/sweep.py --config configs/case2_main.yaml
+    python scripts/sweep.py --config configs/case2_main.yaml --set sweep.fit_tokens=100000
 """
 
 import argparse

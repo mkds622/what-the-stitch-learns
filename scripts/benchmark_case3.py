@@ -55,10 +55,9 @@ Precision. As in training: float32 parameters, float16 arithmetic under
 autocast, a gradient scaler, the decoder gradient projected and clipped before
 the step and the dictionary renormalised after it.
 
-The auxiliary term. Its exact form is settled in principle and not yet written:
-the dead features are fitted to the gradient of the task loss with respect to
-the reconstruction. What is timed is the arithmetic that any version of it
-needs. The gradient at the reconstruction is kept from the main backward pass,
+The auxiliary term, written since as ``task_auxiliary_loss`` in
+``stitch.coder``: the dead features are fitted to the gradient of the task loss
+with respect to the reconstruction. What is timed is that arithmetic. The gradient at the reconstruction is kept from the main backward pass,
 which computes it anyway on its way from B's output through B's lower half, so
 B is not run backward a second time. The dead features chosen from the
 pre-activations, as ``auxiliary_latents`` already does, are decoded and fitted

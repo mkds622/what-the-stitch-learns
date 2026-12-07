@@ -17,10 +17,10 @@ Measures, on the current GPU and the current filesystem:
   4. Where the cached path saturates, and whether this machine reaches it
 
 Usage:
-    python benchmark_case2.py
-    python benchmark_case2.py --quick
-    python benchmark_case2.py --disk-only --scratch /scratch/kumar
-    python benchmark_case2.py --model-b vit_base_patch16_224 --file-gb 32
+    python scripts/benchmark_case2.py
+    python scripts/benchmark_case2.py --quick
+    python scripts/benchmark_case2.py --disk-only --scratch /scratch/kumar
+    python scripts/benchmark_case2.py --model-b vit_base_patch16_224 --file-gb 32
 
 
 IMPLEMENTATION NOTES

@@ -11,6 +11,11 @@ of the same configuration show, which is a number the seed grid provides.
 configuration. Neither alone says anything, because either can be made perfect
 by ruining the other, so the pair is the thing that gets compared.
 
+The rest draws the dictionary comparisons: per pair of runs, the
+distributions, shares, pairings, matrices and positions for each way of
+comparing and each reading; and across pairs and depths, where every pair sits
+between random dictionaries and two seeds of one case.
+
 Plotting is kept apart from the shaping. The functions that turn results into
 series are tested; the ones that draw are thin enough to read.
 """

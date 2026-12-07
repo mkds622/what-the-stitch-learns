@@ -9,10 +9,14 @@ dictionary trained to reproduce another?
 What is compared
 ----------------
 
-A feature is a direction in the output space, held in a column of the decoder.
-Two coders have learned the same feature when some column of one points the
-same way as some column of the other, whatever position it occupies in either
-dictionary, since nothing fixes the order.
+A feature is read three ways: by its decoder direction, the column of the
+decoder it writes; by its encoder direction, the row of the encoder that
+selects it; and by its firing, the tokens it is active on. The decoder is
+compared only between coders that write into the same layer, so not between
+case 1, which writes into A, and the cases that write into B (cases 2, 3 and
+4). Two coders have learned the same feature when some feature of one points
+the same way as some feature of the other, whatever position it occupies in
+either dictionary, since nothing fixes the order.
 
 So for each feature in one dictionary, find its closest counterpart in the
 other by cosine, and look at the distribution of those similarities. A

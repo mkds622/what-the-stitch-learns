@@ -7,12 +7,12 @@ map would have described the activation just as closely at the same cost per
 token, without any of the machinery.
 
 The estimator is reduced-rank regression: the best rank-k linear map from the
-layer the coder reads to the layer it reconstructs. It covers both objectives
-with one piece of arithmetic, because a coder reproducing its own input is the
-case where the two layers are the same, and reduced-rank regression from an
-activation to itself is principal component analysis of that activation. One
-estimator means the coder-over-baseline ratio means the same thing in both
-cases, which is the only way the two can be compared.
+layer the coder reads to the layer it reconstructs. It covers cases 1 and 2,
+the two with a reconstruction target, with one piece of arithmetic, because a 
+coder reproducing its own input is the case where the two layers are the same, 
+and reduced-rank regression from an activation to itself is principal component 
+analysis of that activation. One estimator means the coder-over-baseline ratio 
+means the same thing in both cases, which is the only way the two can be compared.
 
     rank-k map from x to y   ==   PCA of x, when y is x
 

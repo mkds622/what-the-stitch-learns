@@ -6,24 +6,24 @@ objective gives the ceiling, a set spanning two objectives gives the
 comparison, and a set containing both gives all three numbers at once.
 
     # the ceiling, from the seed repeats of one grid
-    python scripts/compare.py --from-grid grids/noise_control_200M_c5e-3_x16.json \
-        --out comparisons/control_seeds.json
+    python scripts/compare.py --from-grid grids/main3_case1_add_12.json \
+        --out comparisons/case1_seeds_add_12.json
 
-    # the comparison, one depth, both objectives, every seed
-    python scripts/compare.py --from-grid grids/main_case1_add_12.json \
-                                          grids/main_case2_add_12.json \
-        --out comparisons/main_add_12.json --figure figures/comparison_add_12.png
+    # the comparison, one depth, two cases, every seed
+    python scripts/compare.py --from-grid grids/main3_case1_add_12.json \
+                                          grids/main3_case2_add_12.json \
+        --out comparisons/main3_add_12.json --figure figures/comparison_add_12.png
 
     # the same, with the whole set of figures rather than the one
-    python scripts/compare.py --from-grid grids/main_case1_add_12.json \
-                                          grids/main_case2_add_12.json \
-        --out comparisons/main_add_12.json --reading encoder \
+    python scripts/compare.py --from-grid grids/main3_case1_add_12.json \
+                                          grids/main3_case2_add_12.json \
+        --out comparisons/main3_add_12.json --reading encoder \
         --figures figures/add_12 --title "block 12"
 
     # also comparing what the features respond to, not only what they look for
-    python scripts/compare.py --from-grid grids/main_case1_add_12.json \
-                                          grids/main_case2_add_12.json \
-        --out comparisons/main_add_12.json --reading encoder \
+    python scripts/compare.py --from-grid grids/main3_case1_add_12.json \
+                                          grids/main3_case2_add_12.json \
+        --out comparisons/main3_add_12.json --reading encoder \
         --firing --config configs/case1_main.yaml --device cuda
 
 Soft matching is measured alongside the other readings unless --no-soft is

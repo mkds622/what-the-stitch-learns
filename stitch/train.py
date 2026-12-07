@@ -1,9 +1,12 @@
 """The training loop.
 
-Pulls token batches from an activation source, takes an optimiser step for each
-one, and stops when the token budget is spent. Everything it needs is passed
-in, so the same loop trains every objective and the only thing that changes
-between them is which layer is the input and which is the target.
+Two loops. ``train`` pulls token batches from an activation source, takes an
+optimiser step for each one, and stops when the token budget is spent; it
+trains cases 1 and 2, which differ only in which layer is the input and which
+is the target. ``train_images`` trains cases 3 and 4: the coder sits between
+A's cut and B's, each step runs B's remaining layers forward and backward, and
+the loss is taken at B's output, against B's own output in case 3 and the true
+labels in case 4. Both count the budget in tokens.
 
 Four calls happen around each step, in this order, and the order is not
 incidental:

@@ -15,8 +15,7 @@ Two things are set up per run:
 
 The crash file is written to a shared ``crashes/`` directory as well as to the
 run directory, so that every failure across every run can be listed in one place
-without walking the run tree. ``scripts/crash_viewer.py`` renders that directory
-as a single HTML page, newest first.
+without walking the run tree.
 
 A run killed outright, by the OOM killer or SIGKILL, cannot write anything. That
 case is detectable instead by a ``status.json`` that still says RUNNING with no

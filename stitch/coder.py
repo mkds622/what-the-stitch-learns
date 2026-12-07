@@ -12,10 +12,16 @@ carrying several overlapping things at once. Sparsity is what forces the
 representation to commit: without it the encoder can spread an activation
 thinly across every feature and reconstruct perfectly while describing nothing.
 
-Input and output widths are separate. When they are equal this is an ordinary
-sparse autoencoder reconstructing its own input. When they differ it
-reconstructs something else, which is the only structural difference between
-the objectives being compared.
+Input and output widths are separate settings, and in this study they are
+equal: both backbones are ViT-B/16, so the activation the coder writes has the
+same width as the one it reads. With equal widths the coder only has to
+untangle the features its input already carries. A target of a different width
+would be structurally different, and the coder would also have to synthesise or
+discard information to reach it.
+
+The coder is the same in every case; what differs is its target, A's own
+activation, B's activation, B's output or the true labels, and the loss follows
+from the target.
 
 Centring
 --------
@@ -51,6 +57,15 @@ Both the selection among dead features and the coefficients given to them come
 from the pre-activation rather than the post-ReLU value. A feature is usually
 dead because its pre-activation is negative on every token, so its post-ReLU
 value is zero and would carry no gradient either.
+
+This follows the auxiliary loss of Gao et al. (2024). Per token, the ``aux_k``
+dead features with the largest pre-activations reconstruct the detached
+residual, and the term is added to the loss weighted by ``aux_loss_coeff``;
+``aux_k`` is the fraction ``aux_k_frac`` of the dictionary. When the loss is
+taken at B's output there is no residual to fit, so ``task_auxiliary_loss``
+fits the dead features to the descent direction of that loss at the
+reconstruction, taken from the main backward pass, each token scaled to the
+norm of an activation token.
 """
 
 from __future__ import annotations
@@ -339,11 +354,11 @@ class DeadFeatureTracker(nn.Module):
     checkpoint, and a resumed run does not start by calling every feature
     alive.
 
-    Nothing is done about them yet. Dead features are commonly revived by
-    periodic resampling or by an auxiliary term that makes them fire; which, if
-    either, is needed depends on how large the fraction actually gets, so we will
-    measure it first. TODO: add a mechanism to revive dead features if required,
-    and a test that it works.
+    The mask it keeps is what the auxiliary loss reads, which gives the dead
+    features a gradient again: ``compute_loss`` asks them to fit the error the
+    live features left, and ``task_auxiliary_loss``, used when the loss is
+    taken at B's output, fits them to that loss's gradient at the
+    reconstruction.
     """
 
     def __init__(self, d_latent: int, window: int):

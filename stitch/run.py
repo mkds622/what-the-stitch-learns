@@ -7,6 +7,9 @@ it tells you what a run actually consists of:
     configuration -> backbones -> images -> activations -> coder -> training
                                                                -> evaluation
 
+Cases 3 and 4 take a second path, ``run_through_b``, where the coder is placed
+between A's cut and B's and trained through B's remaining layers.
+
 Nothing here makes a decision. Every number comes from the configuration, and
 anything the configuration leaves at a placeholder is printed at startup rather
 than quietly used.
