@@ -1,0 +1,91 @@
+--- eval_l0
+
+spread of eval_l0 across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    114.99936  0.00019    114.99912  114.99964
+--- eval_l0_frac
+
+spread of eval_l0_frac across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.14974    0.00000    0.14974    0.14974
+--- eval_effective_expansion
+
+spread of eval_effective_expansion across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    7.52604    0.16057    7.35677    7.73698
+--- eval_effective_features
+
+spread of eval_effective_features across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    2516.26254 31.38825   2475.81383 2554.14349
+--- eval_frequency_gini
+
+spread of eval_frequency_gini across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.67129    0.00349    0.66662    0.67580
+--- eval_max_feature_frequency
+
+spread of eval_max_feature_frequency across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.27056    0.01491    0.25408    0.28818
+--- eval_dead_or_dormant
+
+spread of eval_dead_or_dormant across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.52962    0.01004    0.51644    0.54020
+--- eval_dead_or_dormant_wider
+
+spread of eval_dead_or_dormant_wider across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.52962    0.01004    0.51644    0.54020
+--- train_dead
+
+spread of train_dead across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.42619    0.01903    0.40023    0.44466
+--- substituted_top1
+
+spread of substituted_top1 across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.90230    0.00315    0.89898    0.90738
+--- agreement
+
+spread of agreement across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.82488    0.00208    0.82276    0.82797
+--- gate_passed
+
+spread of gate_passed across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    0.00000    0.00000    0.00000    0.00000
+--- eval_task_loss
+
+spread of eval_task_loss across train.seed
+
+n    mean       std        min        max
+------------------------------------------------
+5    2.21030    0.00366    2.20463    2.21488
