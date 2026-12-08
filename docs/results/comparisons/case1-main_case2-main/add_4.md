@@ -1,0 +1,265 @@
+# Case 1 (main) and case 2 (main), `add_4`
+
+[Back to the layers](index.md)
+
+## One-to-one pairing
+
+<details><summary>Encoder direction</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+**Frequency bands**
+
+![Frequency bands](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/frequency_bands.png)
+
+Matched similarity split by how often a feature fires.
+
+**Pairing**
+
+![Pairing](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/pairing.png)
+
+Which feature was paired with which, each dictionary ordered by how often its features fire.
+
+**Matrix**
+
+![Matrix](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/matrix.png)
+
+Every drawn feature against every drawn feature, with the pairing on the diagonal.
+
+**Dictionary sampled**
+
+![Dictionary sampled](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/dictionary_sampled.png)
+
+One square per feature, shaded by how well it matched, from an even sample of the dictionary.
+
+**Dictionary full**
+
+![Dictionary full](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/encoder/dictionary_full.png)
+
+Every feature of the dictionary, shaded by how well it matched.
+
+</details>
+
+<details><summary>Firing pattern</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+**Frequency bands**
+
+![Frequency bands](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/frequency_bands.png)
+
+Matched similarity split by how often a feature fires.
+
+**Pairing**
+
+![Pairing](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/pairing.png)
+
+Which feature was paired with which, each dictionary ordered by how often its features fire.
+
+**Matrix**
+
+![Matrix](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/matrix.png)
+
+Every drawn feature against every drawn feature, with the pairing on the diagonal.
+
+**Dictionary sampled**
+
+![Dictionary sampled](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/dictionary_sampled.png)
+
+One square per feature, shaded by how well it matched, from an even sample of the dictionary.
+
+**Dictionary full**
+
+![Dictionary full](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing/dictionary_full.png)
+
+Every feature of the dictionary, shaded by how well it matched.
+
+</details>
+
+<details><summary>Firing, along the encoder pairing</summary>
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/one_to_one/firing_along_encoder_pairing/distributions.png)
+
+The three similarity distributions, one per panel.
+
+</details>
+
+## Best match
+
+<details><summary>Encoder direction</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/encoder/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/encoder/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/encoder/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/encoder/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+</details>
+
+<details><summary>Firing pattern</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/firing/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/firing/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/firing/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/best_match/firing/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+</details>
+
+## Soft matching
+
+<details><summary>Encoder direction</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/encoder/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/encoder/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/encoder/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/encoder/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+</details>
+
+<details><summary>Firing pattern</summary>
+
+**Summary**
+
+![Summary](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/firing/summary.png)
+
+Nearest-match similarity for random dictionaries, two seeds of one case, and the two cases, with where the comparison sits between them.
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/firing/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Distributions**
+
+![Distributions](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/firing/distributions.png)
+
+The three similarity distributions, one per panel.
+
+**Shares**
+
+![Shares](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/soft_matching/firing/shares.png)
+
+Share of features matched, partly matched and unmatched.
+
+</details>
+
+## Linear CKA
+
+<details><summary>Firing pattern</summary>
+
+**Position**
+
+![Position](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/linear_cka/firing/position.png)
+
+Where the comparison sits between random dictionaries (0) and two seeds of one case (1).
+
+**Pairs**
+
+![Pairs](../../../../figures/main4/comparison_pairs/add_4/case1-main_case2-main/linear_cka/firing/pairs.png)
+
+Every pair of runs, by kind, with each kind's mean.
+
+</details>
