@@ -321,7 +321,11 @@ def upstream(gm, node: str):
     freezes the other and no weights are duplicated in memory.
     """
     from nn_lib.models import GraphModulePlus
-    return GraphModulePlus.new_from_copy(gm).extract_subgraph(output=node).eval()
+    return (
+        GraphModulePlus.new_from_copy(gm)
+        .extract_subgraph(output=node, drop_unused_inputs=True)
+        .eval()
+    )
 
 
 def downstream(gm, node: str):
@@ -332,7 +336,11 @@ def downstream(gm, node: str):
     on behaviour rather than on reconstruction.
     """
     from nn_lib.models import GraphModulePlus
-    return GraphModulePlus.new_from_copy(gm).extract_subgraph(inputs=[node]).eval()
+    return (
+        GraphModulePlus.new_from_copy(gm)
+        .extract_subgraph(inputs=[node], drop_unused_inputs=True)
+        .eval()
+    )
 
 
 def make_extractor(gm, nodes: list[str]):
@@ -391,6 +399,7 @@ def stitch(model_a, node_a: str, connector: nn.Module, model_b, node_b: str):
             f"model_b_{node_b_noop}": "connector",
         },
         auto_trace=False,
+        share_inputs_by_position=True,
     ).eval()
 
 
