@@ -25,7 +25,8 @@ from stitch.coder import SparseCoder                                    # noqa: 
 from stitch.config import Config                                        # noqa: E402
 from stitch.evaluate import (                                           # noqa: E402
     check_gates, evaluate, feature_frequencies, frequency_concentration,
-    reconstruction_metrics, silent_at_wider_window, substitution_accuracy,
+    reconstruction_metrics, silent_at_wider_window, sparsity_metrics,
+    substitution_accuracy,
 )
 from stitch.sweep import LinearStitch                                   # noqa: E402
 
@@ -944,3 +945,51 @@ def test_the_ratio_is_against_the_fit_not_against_one(cfg):
     cfg.eval.linear_fit = 1.0
     metrics = evaluate(PerfectCoder(), stream(), KEY, KEY, cfg)
     assert metrics["eval_fit_ratio"] == pytest.approx(1.0, abs=1e-4)
+
+
+# ----------------------------------------------------------------------
+# cases 3 and 4: no activation target
+# ----------------------------------------------------------------------
+
+def test_the_dictionary_metrics_are_the_same_without_a_target():
+    coder = SparseCoder(WIDTH, WIDTH, 4, sparsity="topk", k=3)
+    with_target = reconstruction_metrics(coder, stream(), KEY, KEY, None)
+    without = sparsity_metrics(coder, stream(), KEY, None)
+    assert set(without) == set(with_target) - {"eval_mse", "eval_explained_variance"}
+    for key, value in without.items():
+        assert value == pytest.approx(with_target[key]), key
+
+
+def test_without_an_explained_variance_there_is_no_reconstruction_gate(cfg):
+    metrics = sparsity_metrics(PerfectCoder(), stream(), KEY, None)
+    gates = check_gates(metrics, cfg, WIDTH)
+    assert "reconstructs" not in gates
+    assert gates["passed"] == all(value for name, value in gates.items() if name != "passed")
+
+
+def test_the_task_loss_is_the_cross_entropy_against_the_models_own_distribution(loader):
+    upper, lower = Upper(), Lower()
+    result = substitution_accuracy(HalfCoder(), upper, lower, loader, scale_in=1.0,
+                                   scale_out=1.0, max_images=32, task_loss="distribution")
+    with torch.no_grad():
+        images = torch.cat([batch for batch, _ in loader])
+        plain = lower(upper(images))
+        substituted = lower(upper(images) * 0.5)
+        expected = -(torch.softmax(plain, -1) * torch.log_softmax(substituted, -1)).sum(-1).mean()
+    assert result["eval_task_loss"] == pytest.approx(float(expected), rel=1e-5)
+    assert "eval_task_loss" not in substitution_accuracy(
+        HalfCoder(), upper, lower, loader, scale_in=1.0, scale_out=1.0, max_images=32)
+
+
+def test_the_task_loss_against_the_labels_reads_them_in_the_models_numbering(loader):
+    upper, lower = Upper(), Lower()
+    label_map = torch.tensor([4, 3, 2, 1, 0])
+    result = substitution_accuracy(HalfCoder(), upper, lower, loader, scale_in=1.0,
+                                   scale_out=1.0, max_images=32, label_map=label_map,
+                                   task_loss="labels")
+    with torch.no_grad():
+        images = torch.cat([batch for batch, _ in loader])
+        labels = torch.cat([batch for _, batch in loader])
+        substituted = lower(upper(images) * 0.5)
+        expected = torch.nn.functional.cross_entropy(substituted, label_map[labels])
+    assert result["eval_task_loss"] == pytest.approx(float(expected), rel=1e-5)

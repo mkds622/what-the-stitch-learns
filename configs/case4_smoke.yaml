@@ -1,0 +1,98 @@
+# Main pair, fourth objective: the coder reads A at the cut and writes into B at
+# the same depth, and is trained against the true labels through the merged
+# model, A's upper half, the coder and B's lower half, all frozen but the
+# coder. Every other setting is the one cases 1 and 2 run with.
+#
+# Smoke run: the main settings at 50M tokens, one seed, the budget of the
+# auxiliary coefficient and learning rate grids for cases 1 and 2.
+#
+# Values marked PENDING are placeholders awaiting a decision and are printed
+# as such at startup. See CONFIG.md.
+
+objective: case4
+tag: smoke
+
+dataset:
+  name: imagenet-100
+  root: "data/imagenet-100"
+  source_url: ""                 # PENDING: which published subset
+  split: train
+  eval_split: val
+  num_workers: 8
+  pin_memory: true
+  label_reference: "/data/datasets/imagenet/train"
+
+models:
+  a:
+    name: vit_base_patch16_224.augreg_in21k_ft_in1k
+    source: timm
+    pretrained: true
+    label: A
+  b:
+    name: deit_base_patch16_224.fb_in1k
+    source: timm
+    pretrained: true
+    label: B
+
+layer_pairs:
+  count: 3                       # read by the sweep only; a run's depth is set
+  matched_depth_only: true       # by activations.layers below
+  ranking_file: sweeps/layer_sweep_main.json
+
+sweep:
+  metric: explained_variance
+  fit_tokens: 500000
+  ridge: 1e-3
+  out_file: sweeps/layer_sweep_main.json
+
+coder:
+  expansion: 16
+  tie_decoder_init: false 
+  sparsity:
+    mode: topk
+    k_frac: 0.15
+    coeff: 30.72
+    normalize_decoder: true
+  dead_features:
+    track_window: 1000
+    aux_loss_coeff: 0.03125
+    aux_k_frac: 0.05
+
+activations:
+  mode: cached
+  cache_dir: cache                   # one folder per execution, deleted when it ends
+  # Two entries: the cut in A the coder reads, and the cut in B it writes into.
+  layers: ["A@add_12", "B@add_12"]
+  extraction_batch_size: 128
+  scaling: unit_norm
+  scale_tokens: 100000
+  shuffle_buffer_tokens: 500000  # PENDING
+
+train:
+  tokens: 50000000
+  token_batch: 4096
+  lr: 5e-4
+  optimizer: adam
+  seed: 0
+  device: cuda
+  dtype: float16
+  log_every: 100
+  eval_every: 5000
+  checkpoint_every: 25000
+  keep_checkpoints: 2
+  grad_clip: 1.0
+
+logging:
+  backend: jsonl
+  run_root: runs
+  level: INFO
+  csv_mirror: true
+
+eval:
+  batches: null            # every token of the evaluation split, once
+  images: 5000
+  fit_fraction: 0.8         
+  min_l0: 1.0
+  max_l0_frac: 0.5          
+  max_allowed_silent: 0.5   
+  max_feature_frequency: 0.9

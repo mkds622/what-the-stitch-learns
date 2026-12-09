@@ -235,6 +235,52 @@ def reconstruction_metrics(coder: SparseCoder, batches: Iterator[dict[str, Tenso
 
 
 @torch.no_grad()
+def sparsity_metrics(coder: SparseCoder, batches: Iterator[dict[str, Tensor]],
+                     source_key: str, count: int | None,
+                     device: torch.device | str = "cpu") -> dict[str, float]:
+    """The dictionary's metrics from :func:`reconstruction_metrics`, without a target.
+
+    For cases 3 and 4, where the coder's output goes into B and the loss is
+    taken at B's output, so there is no activation target and no explained
+    variance. Everything about the code itself is the same quantity under the
+    same name.
+    """
+    device = torch.device(device)
+    coder = coder.to(device).eval()
+
+    active = 0.0
+    fired = torch.zeros(coder.d_latent, device=device)
+    tokens = 0
+    for index, batch in enumerate(batches):
+        if count is not None and index >= count:
+            break
+        latents = coder.encode(batch[source_key].to(device))
+        tokens += latents.shape[0]
+        active += float((latents > 0).float().sum())
+        fired += (latents > 0).float().sum(dim=0)
+
+    if tokens == 0:
+        raise ValueError("the activation stream produced no batches")
+
+    frequencies = fired / tokens
+    l0 = active / tokens
+    alive = float((frequencies > 0).float().sum())
+    concentration = frequency_concentration(frequencies)
+
+    return {
+        "eval_l0": l0,
+        "eval_l0_frac": l0 / coder.d_out,
+        "eval_dead_or_dormant": float((frequencies == 0).float().mean()),
+        "eval_effective_expansion": alive / coder.d_out,
+        "eval_max_feature_frequency": float(frequencies.max()),
+        "eval_median_feature_frequency": concentration["median"],
+        "eval_frequency_gini": concentration["gini"],
+        "eval_effective_features": concentration["effective"],
+        "eval_tokens": float(tokens),
+    }
+
+
+@torch.no_grad()
 def feature_frequencies(coder: SparseCoder, batches: Iterator[dict[str, Tensor]],
                         source_key: str, count: int | None,
                         device: torch.device | str = "cpu") -> Tensor:
@@ -335,6 +381,7 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
                           label_map: Tensor | None = None,
                           reference_upper: nn.Module | None = None,
                           baseline: nn.Module | None = None,
+                          task_loss: str | None = None,
                           ) -> dict[str, float]:
     """What the model predicts when the coder's output replaces the activation.
 
@@ -379,6 +426,11 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
             arrives in, because the sweep that fitted it never scaled anything.
             The coder is the one working in scaled units, and the scaling is
             undone on its output alone.
+        task_loss: also report ``eval_task_loss``, the training loss of case 3
+            or case 4 on held-out images: ``"distribution"``, the cross-entropy
+            of the substituted prediction against the unmodified model's
+            distribution; ``"labels"``, its cross-entropy against the labels,
+            in the model's numbering.
 
     Returns:
         Top-1 accuracy of the unmodified model, top-1 with the reconstruction
@@ -410,6 +462,9 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
 
     correct_plain = correct_substituted = agreed = seen = 0
     correct_baseline = agreed_baseline = 0
+    summed_loss = 0.0
+    if task_loss not in (None, "distribution", "labels"):
+        raise ValueError(f"unknown task loss {task_loss!r}")
 
     for images, labels in loader:
         if seen >= max_images:
@@ -430,6 +485,14 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
 
         plain_class = plain.argmax(dim=-1)
         substituted_class = substituted.argmax(dim=-1)
+
+        if task_loss == "distribution":
+            summed_loss += float(-(torch.softmax(plain.float(), dim=-1)
+                                   * torch.log_softmax(substituted.float(), dim=-1))
+                                 .sum(dim=-1).sum())
+        elif task_loss == "labels":
+            summed_loss += float(nn.functional.cross_entropy(
+                substituted.float(), labels, reduction="sum"))
 
         correct_plain += int((plain_class == labels).sum())
         correct_substituted += int((substituted_class == labels).sum())
@@ -458,6 +521,9 @@ def substitution_accuracy(coder: SparseCoder, upper: nn.Module, lower: nn.Module
         "agreement": agreed / seen,
         "images": float(seen),
     }
+
+    if task_loss is not None:
+        result["eval_task_loss"] = summed_loss / seen
 
     if baseline is not None:
         baseline_top1 = correct_baseline / seen
@@ -523,17 +589,20 @@ def check_gates(metrics: dict[str, float], cfg, width: int) -> dict[str, bool]:
     Returns:
         One entry per gate, plus ``passed``, true only when all of them are.
     """
-    gates = {
-        "finite": all(math.isfinite(value) for value in metrics.values()),
-        "reconstructs": (metrics["eval_explained_variance"]
-                         >= cfg.eval.fit_fraction * cfg.eval.linear_fit),
+    gates = {"finite": all(math.isfinite(value) for value in metrics.values())}
+    # Cases 3 and 4 have no explained variance; their reconstructs gate reads
+    # accuracy against a trained linear connector and is not measured here.
+    if "eval_explained_variance" in metrics:
+        gates["reconstructs"] = (metrics["eval_explained_variance"]
+                                 >= cfg.eval.fit_fraction * cfg.eval.linear_fit)
+    gates.update({
         "not_collapsed": metrics["eval_l0"] >= cfg.eval.min_l0,
         "not_dense": metrics["eval_l0"] <= cfg.eval.max_l0_frac * width,
         "features_alive": (metrics["eval_dead_or_dormant"]
                            <= cfg.eval.max_allowed_silent),
         "no_always_on_feature":
             metrics["eval_max_feature_frequency"] <= cfg.eval.max_feature_frequency,
-    }
+    })
     gates["passed"] = all(gates.values())
 
     failed = [name for name, ok in gates.items() if not ok and name != "passed"]

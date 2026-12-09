@@ -378,3 +378,205 @@ def test_a_different_seed_trains_a_different_coder(cfg, tmp_path):
         results.append(coder.decoder.weight.clone())
 
     assert not torch.equal(results[0], results[1])
+
+
+# ----------------------------------------------------------------------
+# cases 3 and 4: whole images, a loss at B's output
+#
+# Toy halves: A's upper half turns a 32 by 32 image into 16 tokens, B's lower
+# half averages its tokens into class scores, and B in full is a separate small
+# model, so its output is a real target the coder has to match through B.
+# ----------------------------------------------------------------------
+
+from torch import nn                                                  # noqa: E402
+from torch.utils.data import TensorDataset                            # noqa: E402
+
+from stitch.activations import (                                      # noqa: E402
+    CachedImages, build_image_cache, cache_settings,
+)
+from stitch.config import ModelConfig                                 # noqa: E402
+from stitch.data import build_loader                                  # noqa: E402
+from stitch.train import (                                            # noqa: E402
+    CoderConnector, cached_step_inputs, image_step_inputs, soft_cross_entropy,
+    train_images,
+)
+
+CHANNELS = 4
+CLASSES = 6
+IMAGES = 24
+PER_STEP = 4
+TOKENS_PER_IMAGE = 16
+
+
+class Upper(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Conv2d(3, CHANNELS, kernel_size=8, stride=8)
+
+    def forward(self, images):
+        return self.proj(images).flatten(2).transpose(1, 2)
+
+
+class Lower(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.head = nn.Linear(CHANNELS, CLASSES)
+
+    def forward(self, tokens):
+        return self.head(tokens.mean(dim=1))
+
+
+def b_distribution(logits, b_logits, labels):
+    return soft_cross_entropy(logits, torch.softmax(b_logits, dim=-1))
+
+
+def image_cfg() -> Config:
+    c = Config(objective="case3")
+    c.models.b = ModelConfig(label="B")
+    c.activations.layers = ["A@add_12", "B@add_12"]
+    c.activations.cache_dtype = "float32"
+    c.train.device = "cpu"
+    c.train.dtype = "float32"
+    c.train.token_batch = PER_STEP * TOKENS_PER_IMAGE
+    c.train.tokens = PER_STEP * TOKENS_PER_IMAGE * 12
+    c.train.lr = 1e-2
+    c.train.log_every = 1
+    c.train.eval_every = 1000
+    c.train.checkpoint_every = 1000
+    c.coder.dead_features.aux_loss_coeff = 0.03125
+    c.coder.dead_features.track_window = 2
+    c.dataset.num_workers = 0
+    c.dataset.pin_memory = False
+    return c
+
+
+@pytest.fixture
+def through_b():
+    torch.manual_seed(5)
+    halves = (Upper().eval(), Lower().eval(),
+              nn.Sequential(Upper(), Lower()).eval())
+    for module in halves:
+        module.requires_grad_(False)
+    split = TensorDataset(torch.rand(IMAGES, 3, 32, 32), torch.arange(IMAGES) % CLASSES)
+    return halves, split
+
+
+def fresh_coder():
+    torch.manual_seed(6)
+    coder = SparseCoder(CHANNELS, CHANNELS, 4, sparsity="topk", k=2)
+    return coder, DeadFeatureTracker(coder.d_latent, 2)
+
+
+def forwards(upper, lower, connector):
+    """From the cache, connector then B's lower half; from images, A's upper half first.
+
+    The second is what the model merged by ``stitch`` computes, written out.
+    """
+    return (lambda activation: lower(connector(activation)),
+            lambda images: lower(connector(upper(images))))
+
+
+def train_through_b(tmp_path, through_b, cached: bool):
+    (upper, lower, full_b), split = through_b
+    cfg = image_cfg()
+    coder, tracker = fresh_coder()
+    connector = CoderConnector(coder, 2.0, 2.0)
+    from_cache, from_images = forwards(upper, lower, connector)
+    if cached:
+        path = build_image_cache(tmp_path / "cache",
+                                 cache_settings(cfg, "add_12", {"crop_pct": 0.9}),
+                                 upper, full_b, build_loader(cfg, split, 5, shuffle=False), "cpu")
+        dataset, step_inputs, forward = CachedImages(path), cached_step_inputs, from_cache
+    else:
+        dataset, step_inputs, forward = split, image_step_inputs(full_b), from_images
+
+    logger = FakeLogger()
+    train_images(cfg, build_loader(cfg, dataset, PER_STEP, shuffle=True), step_inputs,
+                 forward, connector, b_distribution, tracker,
+                 tokens_per_image=TOKENS_PER_IMAGE, scales={}, logger=logger,
+                 run_dir=tmp_path / ("cached" if cached else "direct"))
+    return coder, logger
+
+
+def test_cached_and_image_training_train_the_same_coder(tmp_path, through_b):
+    direct, _ = train_through_b(tmp_path, through_b, cached=False)
+    cached, _ = train_through_b(tmp_path, through_b, cached=True)
+    for (name, one), (_, two) in zip(direct.state_dict().items(), cached.state_dict().items()):
+        assert torch.allclose(one, two, atol=1e-5), name
+
+
+def test_only_the_coder_trains_through_b(tmp_path, through_b):
+    (upper, lower, full_b), _ = through_b
+    before = [p.clone() for m in (upper, lower, full_b) for p in m.parameters()]
+    untrained, _ = fresh_coder()
+
+    coder, _ = train_through_b(tmp_path, through_b, cached=False)
+
+    after = [p for m in (upper, lower, full_b) for p in m.parameters()]
+    assert all(torch.equal(one, two) for one, two in zip(before, after))
+    assert not torch.equal(coder.encoder.weight, untrained.encoder.weight)
+
+
+def test_the_budget_is_counted_in_tokens_of_whole_images(tmp_path, through_b):
+    _, logger = train_through_b(tmp_path, through_b, cached=False)
+    assert logger.steps == list(range(1, 13))
+    last = logger.calls[-1][1]
+    assert last["tokens"] == 12 * PER_STEP * TOKENS_PER_IMAGE
+    for key in ("loss", "task_loss", "aux_loss", "l0", "dead_fraction",
+                "topk_kth_preactivation"):
+        assert key in last
+
+
+def test_the_task_term_reaches_dead_features_through_b(tmp_path, through_b):
+    """With the term, a feature the tracker calls dead moves; without it, it cannot."""
+    (upper, lower, full_b), split = through_b
+
+    def dead_rows_moved(coefficient):
+        cfg = image_cfg()
+        cfg.coder.dead_features.aux_loss_coeff = coefficient
+        cfg.train.tokens = PER_STEP * TOKENS_PER_IMAGE
+        coder, tracker = fresh_coder()
+        tracker.steps_since_fired.zero_()
+        tracker.steps_since_fired[:4] = 100
+        before = coder.encoder.weight[:4].detach().clone()
+        connector = CoderConnector(coder, 1.0, 1.0)
+        logger = FakeLogger()
+        train_images(cfg, build_loader(cfg, split, PER_STEP, shuffle=True),
+                     image_step_inputs(full_b), forwards(upper, lower, connector)[1],
+                     connector, b_distribution, tracker, tokens_per_image=TOKENS_PER_IMAGE,
+                     scales={}, logger=logger, run_dir=tmp_path / str(coefficient))
+        silent = (coder.encoder.weight[:4].detach() - before).abs().sum(dim=1)
+        return silent, logger.calls[-1][1]
+
+    without, _ = dead_rows_moved(0.0)
+    with_term, metrics = dead_rows_moved(1.0)
+    assert "aux_dead_preactivation" in metrics
+    assert float(with_term.sum()) > float(without.sum())
+
+
+def test_against_the_labels_the_loop_trains_without_bs_output(tmp_path, through_b):
+    """Case 4 reads only the labels, so B's output is not computed."""
+    (upper, lower, full_b), split = through_b
+    cfg = image_cfg()
+    coder, tracker = fresh_coder()
+    untrained = coder.encoder.weight.detach().clone()
+    connector = CoderConnector(coder, 2.0, 2.0)
+    step_inputs = image_step_inputs(None)
+    assert step_inputs(split_batch(split), "cpu")[1] is None
+
+    def labels_loss(logits, b_logits, labels):
+        assert b_logits is None
+        return torch.nn.functional.cross_entropy(logits.float(), labels)
+
+    logger = FakeLogger()
+    train_images(cfg, build_loader(cfg, split, PER_STEP, shuffle=True), step_inputs,
+                 forwards(upper, lower, connector)[1], connector, labels_loss, tracker,
+                 tokens_per_image=TOKENS_PER_IMAGE, scales={}, logger=logger,
+                 run_dir=tmp_path / "labels")
+    assert logger.steps == list(range(1, 13))
+    assert not torch.equal(coder.encoder.weight.detach(), untrained)
+
+
+def split_batch(split):
+    images, labels = zip(*(split[index] for index in range(PER_STEP)))
+    return torch.stack(images), torch.stack(labels)

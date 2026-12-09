@@ -143,14 +143,29 @@ def run_grid(config_path: Path | None, overrides: list[str], axes: dict[str, lis
         that raised is recorded with its error rather than stopping the grid,
         since losing eleven good points to the twelfth is worse than finishing
         with a hole in the table.
+
+        The whole grid is one execution, so every run in it shares its cache
+        folder, and the folder goes when the grid ends.
     """
-    from stitch.config import load_config
+    from stitch.activations import execution_cache_scope
 
     if runner is None:
         from stitch.run import run as runner
 
     points = expand(axes)
     log.info("grid of %d points", len(points))
+
+    with execution_cache_scope():
+        results = _run_points(config_path, overrides, points, out_file, skip_existing, runner)
+
+    failures = sum(1 for record in results if "error" in record)
+    log.info("grid finished, %d points, %d failed", len(results), failures)
+    return results
+
+
+def _run_points(config_path, overrides, points, out_file, skip_existing, runner) -> list[dict]:
+    """Each point in turn, the results written after every one."""
+    from stitch.config import load_config
 
     results = []
     for index, point in enumerate(points, start=1):
@@ -173,8 +188,6 @@ def run_grid(config_path: Path | None, overrides: list[str], axes: dict[str, lis
         results.append(record)
         write_results(results, out_file)
 
-    failures = sum(1 for record in results if "error" in record)
-    log.info("grid finished, %d points, %d failed", len(results), failures)
     return results
 
 

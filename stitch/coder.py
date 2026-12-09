@@ -12,10 +12,16 @@ carrying several overlapping things at once. Sparsity is what forces the
 representation to commit: without it the encoder can spread an activation
 thinly across every feature and reconstruct perfectly while describing nothing.
 
-Input and output widths are separate. When they are equal this is an ordinary
-sparse autoencoder reconstructing its own input. When they differ it
-reconstructs something else, which is the only structural difference between
-the objectives being compared.
+Input and output widths are separate settings, and in this study they are
+equal: both backbones are ViT-B/16, so the activation the coder writes has the
+same width as the one it reads. With equal widths the coder only has to
+untangle the features its input already carries. A target of a different width
+would be structurally different, and the coder would also have to synthesise or
+discard information to reach it.
+
+The coder is the same in every case; what differs is its target, A's own
+activation, B's activation, B's output or the true labels, and the loss follows
+from the target.
 
 Centring
 --------
@@ -51,6 +57,15 @@ Both the selection among dead features and the coefficients given to them come
 from the pre-activation rather than the post-ReLU value. A feature is usually
 dead because its pre-activation is negative on every token, so its post-ReLU
 value is zero and would carry no gradient either.
+
+This follows the auxiliary loss of Gao et al. (2024). Per token, the ``aux_k``
+dead features with the largest pre-activations reconstruct the detached
+residual, and the term is added to the loss weighted by ``aux_loss_coeff``;
+``aux_k`` is the fraction ``aux_k_frac`` of the dictionary. When the loss is
+taken at B's output there is no residual to fit, so ``task_auxiliary_loss``
+fits the dead features to the descent direction of that loss at the
+reconstruction, taken from the main backward pass, each token scaled to the
+norm of an activation token.
 """
 
 from __future__ import annotations
@@ -339,11 +354,11 @@ class DeadFeatureTracker(nn.Module):
     checkpoint, and a resumed run does not start by calling every feature
     alive.
 
-    Nothing is done about them yet. Dead features are commonly revived by
-    periodic resampling or by an auxiliary term that makes them fire; which, if
-    either, is needed depends on how large the fraction actually gets, so we will
-    measure it first. TODO: add a mechanism to revive dead features if required,
-    and a test that it works.
+    The mask it keeps is what the auxiliary loss reads, which gives the dead
+    features a gradient again: ``compute_loss`` asks them to fit the error the
+    live features left, and ``task_auxiliary_loss``, used when the loss is
+    taken at B's output, fits them to that loss's gradient at the
+    reconstruction.
     """
 
     def __init__(self, d_latent: int, window: int):
@@ -414,6 +429,57 @@ def auxiliary_latents(pre_activations: Tensor, dead: Tensor,
 
     values = pre_activations.gather(-1, indices)
     return torch.zeros_like(pre_activations).scatter(-1, indices, values)
+
+
+def descent_target(gradient: Tensor) -> Tensor:
+    """The negative gradient, each token rescaled to the size of an activation token.
+
+    Each token's vector keeps its direction and is scaled to norm
+    ``sqrt(width)``, the mean token norm the activations are scaled to. A token
+    whose gradient is zero stays zero. Computed in float32 and detached.
+
+    Args:
+        gradient: ``(tokens, width)``, the task loss's gradient with respect to
+            the reconstruction.
+
+    Returns:
+        ``(tokens, width)``, float32.
+    """
+    descent = -gradient.detach().float()
+    norms = descent.norm(dim=-1, keepdim=True)
+    size = math.sqrt(descent.shape[-1])
+    factors = torch.where(norms > 0, size / norms.clamp_min(torch.finfo(norms.dtype).tiny),
+                          torch.zeros_like(norms))
+    return descent * factors
+
+
+def task_auxiliary_loss(coder: SparseCoder, pre_activations: Tensor, dead: Tensor,
+                        aux_k: int, gradient: Tensor) -> Tensor:
+    """The auxiliary loss on dead features when the loss is taken at a model's output.
+
+    The dead features are selected as in :func:`compute_loss` and decoded
+    without the decoder bias, and the result is fitted to
+    :func:`descent_target` of the task loss's gradient by the mean squared error
+    over all tokens and dimensions.
+
+    Args:
+        coder: the coder.
+        pre_activations: ``(tokens, d_latent)``, encoder output for the step.
+        dead: ``(d_latent,)`` boolean, from the tracker, read before its update.
+        aux_k: dead features used per token.
+        gradient: ``(tokens, d_out)``, the task loss's gradient with respect to
+            the reconstruction, one row per token in the order of
+            ``pre_activations``.
+
+    Returns:
+        A scalar, unweighted. Zero when nothing is dead.
+    """
+    selected = auxiliary_latents(pre_activations, dead, aux_k)
+    if selected is None:
+        return torch.zeros((), device=pre_activations.device)
+
+    prediction = coder.decode_centred(selected).float()
+    return torch.nn.functional.mse_loss(prediction, descent_target(gradient))
 
 
 def compute_loss(coder: SparseCoder, x: Tensor, target: Tensor,

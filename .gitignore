@@ -9,6 +9,7 @@ venv/
 *.ckpt
 data/
 activations/
+cache/
 mlruns/
 .ipynb_checkpoints/
 .DS_Store

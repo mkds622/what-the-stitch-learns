@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 from abc import ABC, abstractmethod
 from typing import Iterator
 
@@ -416,3 +417,277 @@ def build_source(cfg, models: dict[str, nn.Module], loader: DataLoader,
         raise NotImplementedError("cached activations are not implemented")
 
     raise ValueError(f"unknown activations.mode {mode!r}, expected 'on_the_fly' or 'cached'")
+
+# ----------------------------------------------------------------------
+# cases 3 and 4: images, whole, and their cache
+#
+# The loss is taken at B's output, so a step is a batch of whole images, all of
+# an image's tokens together, not tokens pooled across images. What the step
+# needs from each image is A's activation at the cut, B's logits and the label.
+# On the fly they are computed from the images every step. Cached, they are
+# computed once per image and read back.
+#
+# The training transform is fixed and both models are frozen, so a cache built
+# from the same models, cut, data, transform and storage type holds the same
+# values whoever builds it, and training from it sees what computing them would
+# give. Both paths read their images through the same seeded loader, so they
+# see the same images in the same order.
+#
+# A cache belongs to the execution that built it: one call of a script, one
+# process. Each execution keeps its caches in a folder of its own under
+# ``activations.cache_dir``, reuses them across the runs it makes, and deletes
+# the folder when it ends. No two executions share a cache, so none can read
+# one that is still being written or delete one that another is reading. A
+# folder left by an execution that was killed outright is deleted by the next
+# execution that uses the same directory.
+# ----------------------------------------------------------------------
+
+def images_per_step(token_batch: int, tokens_per_image: int) -> int:
+    """Whole images per step: the number nearest ``token_batch`` tokens."""
+    return max(1, round(token_batch / tokens_per_image))
+
+
+def cache_settings(cfg, cut: str, transform: dict) -> dict:
+    """Everything a cache's contents depend on, and nothing else.
+
+    Args:
+        cfg: the run configuration.
+        cut: the node in A whose activation is stored.
+        transform: the data configuration that decides the pixels, as
+            :func:`stitch.data.shared_transform` checks it.
+    """
+    from dataclasses import asdict
+
+    return {
+        "model_a": asdict(cfg.models.a),
+        "model_b": asdict(cfg.models.b),
+        "cut": cut,
+        "dataset": {"name": cfg.dataset.name, "root": cfg.dataset.root,
+                    "split": cfg.dataset.split},
+        "transform": {key: transform.get(key) for key in sorted(transform)},
+        "cache_dtype": cfg.activations.cache_dtype,
+    }
+
+
+def cache_key(settings: dict) -> str:
+    """A name for a cache, from its settings."""
+    import hashlib
+    import json
+
+    blob = json.dumps(settings, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def process_start(pid: int) -> int | None:
+    """When a process started, in clock ticks since boot, or None if it is not running.
+
+    Read from ``/proc``, which is what separates a process from a later one
+    the system has given the same number.
+    """
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    # The command name is in parentheses and may contain spaces; the fields
+    # after it are space separated, and the start time is the 20th of them.
+    return int(text.rsplit(")", 1)[1].split()[19])
+
+
+OWNER = "owner.json"
+
+
+class CacheScope:
+    """The caches of one execution, deleted when it ends.
+
+    Used as a context manager around everything an execution runs. Scopes nest:
+    an inner one, such as the one around a single run inside a grid, uses the
+    outer one, so the caches last until the outermost ends.
+    """
+
+    def __init__(self):
+        import os
+
+        self.pid = os.getpid()
+        self.start = process_start(self.pid)
+        self.folders: dict[Path, Path] = {}
+
+    def folder(self, root) -> Path:
+        """This execution's folder under ``root``, made on first use.
+
+        The first use under a root also deletes the folders that executions no
+        longer running left there.
+        """
+        import json
+
+        root = Path(root).resolve()
+        if root not in self.folders:
+            root.mkdir(parents=True, exist_ok=True)
+            remove_abandoned(root)
+            folder = root / f"{self.pid}-{self.start}"
+            folder.mkdir()
+            (folder / OWNER).write_text(json.dumps({"pid": self.pid, "start": self.start}))
+            self.folders[root] = folder
+        return self.folders[root]
+
+    def close(self) -> None:
+        import shutil
+
+        for folder in self.folders.values():
+            shutil.rmtree(folder, ignore_errors=True)
+        self.folders.clear()
+
+
+_scope: CacheScope | None = None
+
+
+class execution_cache_scope:
+    """The current execution's cache scope, opened here if none is open yet."""
+
+    def __enter__(self) -> CacheScope:
+        global _scope
+        self.opened = _scope is None
+        if self.opened:
+            _scope = CacheScope()
+        return _scope
+
+    def __exit__(self, *exc) -> None:
+        global _scope
+        if self.opened:
+            try:
+                _scope.close()
+            finally:
+                _scope = None
+
+
+def remove_abandoned(root: Path) -> None:
+    """Delete the folders under ``root`` whose execution is no longer running.
+
+    A folder belongs to an execution that is still running only if a process
+    with its number is running and started when it did. Folders without an
+    owner record are not this module's and are left alone.
+    """
+    import json
+    import shutil
+
+    for folder in Path(root).iterdir():
+        record = folder / OWNER
+        if not record.is_file():
+            continue
+        try:
+            owner = json.loads(record.read_text())
+        except (OSError, ValueError):
+            continue
+        if process_start(owner["pid"]) != owner["start"]:
+            log.info("removing cache folder %s, left by a process no longer running", folder)
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+MANIFEST = "manifest.json"
+
+
+def build_image_cache(folder: Path, settings: dict, upper: nn.Module, full_b: nn.Module,
+                      loader: DataLoader, device) -> Path:
+    """Write A's activation, B's logits and the label for every image, once.
+
+    Written under a temporary name and renamed when complete, so a cache that
+    exists is a whole one. Reused if this folder already holds it.
+
+    Args:
+        folder: the execution's cache folder.
+        settings: from :func:`cache_settings`.
+        upper: images in ``[0, 1]`` to A's activation at the cut.
+        full_b: images in ``[0, 1]`` to B's logits.
+        loader: every image of the split, in order, unshuffled.
+        device: where the two models run.
+
+    Returns:
+        The cache's path.
+    """
+    import json
+    import shutil
+
+    import numpy as np
+
+    key = cache_key(settings)
+    final = Path(folder) / key
+    if (final / MANIFEST).is_file():
+        log.info("using the cache at %s", final)
+        return final
+
+    partial = Path(folder) / f"{key}.partial"
+    shutil.rmtree(partial, ignore_errors=True)
+    partial.mkdir(parents=True)
+
+    count = len(loader.dataset)
+    dtype = np.float16 if settings["cache_dtype"] == "float16" else np.float32
+    log.info("building the cache for %d images at %s", count, final)
+
+    upper = upper.to(device).eval()
+    full_b = full_b.to(device).eval()
+    activations = logits = labels = None
+    written = 0
+
+    with torch.no_grad():
+        for images, targets in loader:
+            images = images.to(device, non_blocking=True)
+            activation = upper(images)
+            output = full_b(images)
+
+            if activations is None:
+                activations = np.lib.format.open_memmap(
+                    partial / "activations.npy", mode="w+", dtype=dtype,
+                    shape=(count, *activation.shape[1:]))
+                logits = np.lib.format.open_memmap(
+                    partial / "logits.npy", mode="w+", dtype=np.float32,
+                    shape=(count, output.shape[-1]))
+                labels = np.lib.format.open_memmap(
+                    partial / "labels.npy", mode="w+", dtype=np.int64, shape=(count,))
+
+            rows = slice(written, written + images.shape[0])
+            activations[rows] = activation.float().cpu().numpy().astype(dtype)
+            logits[rows] = output.float().cpu().numpy()
+            labels[rows] = targets.numpy()
+            written += images.shape[0]
+
+    if written != count:
+        raise RuntimeError(f"the loader gave {written} images of {count}")
+
+    for array in (activations, logits, labels):
+        array.flush()
+    manifest = {"settings": settings, "images": count,
+                "activation_shape": list(activations.shape[1:]),
+                "classes": int(logits.shape[-1])}
+    (partial / MANIFEST).write_text(json.dumps(manifest, indent=2, default=str))
+    del activations, logits, labels
+    partial.rename(final)
+    return final
+
+
+class CachedImages(torch.utils.data.Dataset):
+    """A built cache, read image by image: activation, B's logits, label.
+
+    The files are opened in each worker on first use, never before, so no file
+    handle is shared across the processes a loader starts.
+    """
+
+    def __init__(self, path):
+        import json
+
+        self.path = Path(path)
+        self.manifest = json.loads((self.path / MANIFEST).read_text())
+        self._arrays = None
+
+    def __len__(self) -> int:
+        return self.manifest["images"]
+
+    def __getitem__(self, index: int):
+        import numpy as np
+
+        if self._arrays is None:
+            self._arrays = tuple(np.load(self.path / f"{name}.npy", mmap_mode="r")
+                                 for name in ("activations", "logits", "labels"))
+        activations, logits, labels = self._arrays
+        return (torch.from_numpy(np.array(activations[index])),
+                torch.from_numpy(np.array(logits[index])),
+                int(labels[index]))

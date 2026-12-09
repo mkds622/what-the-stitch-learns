@@ -309,3 +309,188 @@ def test_stitched_model_runs_and_only_the_connector_trains(traced, batch):
     assert trainable, "the connector must remain trainable"
     assert all("connector" in n for n in trainable), \
         f"a backbone is still trainable: {[n for n in trainable if 'connector' not in n][:3]}"
+
+
+# ----------------------------------------------------------------------
+# the merged model trained through
+#
+# A loss at B's output trains the coder through one model built by ``stitch``,
+# which copies two graphs, merges their inputs, rewires the cut and deletes what
+# is left over, and the gradient reaches the coder through B's lower half. Both
+# are checked against A's upper half, the connector and B's lower half called
+# one after another, which is ordinary module calls under ordinary autograd, so
+# any difference between the two is the graph surgery.
+#
+# The project's two architectures, with random weights, at the four cut points
+# the runs use. Float32, on the GPU when there is one, with TF32 switched off
+# for the duration, since it rounds matrix products to a shorter mantissa and
+# would blur the comparisons.
+# ----------------------------------------------------------------------
+
+PAIR_A = "vit_base_patch16_224.augreg_in21k_ft_in1k"
+PAIR_B = "deit_base_patch16_224.fb_in1k"
+CUTS = ["add_4", "add_12", "add_20", "add_24"]
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+class Connector(torch.nn.Module):
+    """The coder between the two halves: flatten the tokens, code, restore."""
+
+    def __init__(self, coder: torch.nn.Module):
+        super().__init__()
+        self.coder = coder
+
+    def forward(self, x):
+        shape = x.shape
+        reconstruction, _ = self.coder(x.reshape(-1, shape[-1]))
+        return reconstruction.reshape(*shape[:-1], reconstruction.shape[-1])
+
+
+@pytest.fixture(scope="module")
+def full_precision():
+    """No TF32 while these tests run, restored afterwards."""
+    matmul = torch.backends.cuda.matmul.allow_tf32
+    cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = matmul
+    torch.backends.cudnn.allow_tf32 = cudnn
+
+
+def frozen_backbone(name: str):
+    model = timm.create_model(name, pretrained=False).eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    return model.to(DEVICE)
+
+
+@pytest.fixture(scope="module")
+def raw_a():
+    torch.manual_seed(0)
+    return frozen_backbone(PAIR_A)
+
+
+@pytest.fixture(scope="module")
+def raw_b():
+    torch.manual_seed(1)
+    return frozen_backbone(PAIR_B)
+
+
+@pytest.fixture(scope="module")
+def images():
+    torch.manual_seed(2)
+    return torch.randn(2, 3, 224, 224).to(DEVICE)
+
+
+def make_connector(seed: int = 3) -> Connector:
+    from stitch.coder import SparseCoder
+    torch.manual_seed(seed)
+    coder = SparseCoder(d_in=WIDTH, d_out=WIDTH, expansion=16,
+                        sparsity="topk", k=round(0.15 * WIDTH),
+                        normalize_decoder=True, tie_init=False)
+    return Connector(coder).to(DEVICE)
+
+
+def soft_cross_entropy(logits, target):
+    return -(target * torch.nn.functional.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+
+
+def coder_gradients(connector: Connector) -> dict:
+    return {name: parameter.grad.detach().clone()
+            for name, parameter in connector.coder.named_parameters()
+            if parameter.grad is not None}
+
+
+@needs_nn_lib
+@pytest.mark.parametrize("block", CUTS)
+def test_a_stitched_into_itself_is_a(full_precision, raw_a, images, block):
+    """With nothing in between, the merge must give back the model it cut."""
+    from stitch.models import stitch, trace
+
+    merged = stitch(trace(raw_a), block, torch.nn.Identity(), trace(raw_a), block)
+
+    with torch.no_grad():
+        expected = raw_a(images)
+        got = merged(images)
+
+    assert got.shape == expected.shape
+    assert torch.allclose(got, expected, atol=1e-5, rtol=1e-5), \
+        f"largest difference {(got - expected).abs().max():.3e}"
+
+
+@needs_nn_lib
+@pytest.mark.parametrize("block", CUTS)
+def test_merged_model_matches_the_halves(full_precision, raw_a, raw_b, images, block):
+    """A into B through the coder, merged, against the three parts called in turn."""
+    from stitch.models import downstream, stitch, trace, upstream
+
+    connector = make_connector()
+    upper_a = upstream(trace(raw_a), block)
+    lower_b = downstream(trace(raw_b), block)
+    merged = stitch(trace(raw_a), block, connector, trace(raw_b), block)
+
+    with torch.no_grad():
+        expected = lower_b(connector(upper_a(images)))
+        got = merged(images)
+
+    assert got.shape == expected.shape
+    assert torch.allclose(got, expected, atol=1e-5, rtol=1e-5), \
+        f"largest difference {(got - expected).abs().max():.3e}"
+
+
+@needs_nn_lib
+@pytest.mark.parametrize("block", CUTS)
+def test_gradients_through_the_merge_match_the_halves(full_precision, raw_a, raw_b,
+                                                      images, block):
+    """The loss at B's output must move the coder the same way along both paths."""
+    from stitch.models import downstream, stitch, trace, upstream
+
+    connector = make_connector()
+    upper_a = upstream(trace(raw_a), block)
+    lower_b = downstream(trace(raw_b), block)
+    merged = stitch(trace(raw_a), block, connector, trace(raw_b), block)
+
+    with torch.no_grad():
+        target = torch.nn.functional.softmax(raw_b(images), dim=-1)
+
+    connector.zero_grad(set_to_none=True)
+    soft_cross_entropy(merged(images), target).backward()
+    through_merge = coder_gradients(connector)
+
+    connector.zero_grad(set_to_none=True)
+    soft_cross_entropy(lower_b(connector(upper_a(images))), target).backward()
+    through_halves = coder_gradients(connector)
+
+    names = {name for name, _ in connector.coder.named_parameters()}
+    assert set(through_merge) == names, \
+        f"no gradient reached {sorted(names - set(through_merge))} through the merge"
+    assert set(through_halves) == names
+
+    for name in names:
+        merged_grad, halves_grad = through_merge[name], through_halves[name]
+        assert merged_grad.abs().max() > 0, f"{name} received a zero gradient"
+        assert torch.allclose(merged_grad, halves_grad, atol=1e-7, rtol=1e-4), \
+            f"{name}: largest difference {(merged_grad - halves_grad).abs().max():.3e}"
+
+
+@needs_nn_lib
+@pytest.mark.parametrize("block", CUTS)
+def test_only_the_coder_trains(full_precision, raw_a, raw_b, images, block):
+    """After a backward pass, no backbone parameter may hold a gradient."""
+    from stitch.models import stitch, trace, trainable_parameters
+
+    connector = make_connector()
+    merged = stitch(trace(raw_a), block, connector, trace(raw_b), block)
+
+    trainable = trainable_parameters(merged)
+    assert trainable and all(name.startswith("connector") for name in trainable), \
+        f"backbone parameters left trainable: {[n for n in trainable if not n.startswith('connector')][:5]}"
+
+    with torch.no_grad():
+        target = torch.nn.functional.softmax(raw_b(images), dim=-1)
+    soft_cross_entropy(merged(images), target).backward()
+
+    stray = [name for name, parameter in merged.named_parameters()
+             if not name.startswith("connector") and parameter.grad is not None]
+    assert not stray, f"backbone parameters received gradients: {stray[:5]}"

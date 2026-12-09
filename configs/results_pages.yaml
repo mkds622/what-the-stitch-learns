@@ -1,0 +1,51 @@
+
+# The results pages: python scripts/results_pages.py --spec configs/results_pages.yaml
+#
+# Every name and tag below is what the pages display.
+
+title: All four cases
+out: docs/results
+
+runs:
+  case1:
+    - name: main
+      folder: figures/main3/case1
+  case2:
+    - name: main
+      folder: figures/main3/case2
+  case3:
+    - name: main4
+      folder: figures/main4/case3
+  case4:
+    - name: main4
+      folder: figures/main4/case4
+
+comparisons:
+  - cases: [case1, case2]
+    tags: [main, main]
+    folder: figures/main4/comparison_pairs
+    pair: case1-main_case2-main
+  - cases: [case1, case3]
+    tags: [main, main4]
+    folder: figures/main4/comparison_pairs
+    pair: case1-main_case3-main4
+  - cases: [case1, case4]
+    tags: [main, main4]
+    folder: figures/main4/comparison_pairs
+    pair: case1-main_case4-main4
+  - cases: [case2, case3]
+    tags: [main, main4]
+    folder: figures/main4/comparison_pairs
+    pair: case2-main_case3-main4
+  - cases: [case2, case4]
+    tags: [main, main4]
+    folder: figures/main4/comparison_pairs
+    pair: case2-main_case4-main4
+  - cases: [case3, case4]
+    tags: [main4, main4]
+    folder: figures/main4/comparison_pairs
+    pair: case3-main4_case4-main4
+
+summaries:
+  - name: every pair across layers
+    folder: figures/main4/results

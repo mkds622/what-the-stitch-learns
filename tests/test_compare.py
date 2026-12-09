@@ -2405,7 +2405,7 @@ def test_the_figures_are_organised_by_way_of_comparing_and_reading(tmp_path):
     pytest.importorskip("matplotlib")
     script = compare_script()
     summary, records = summary_for_figures()
-    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, "block 12")
+    script._figures(tmp_path, summary, records, [], ["encoder"], True, 0.9, "block 12")
 
     expected = set()
     for mechanism in ("best_match", "one_to_one", "soft_matching"):
@@ -2422,8 +2422,8 @@ def test_the_decoder_is_drawn_only_when_asked_for(tmp_path):
     pytest.importorskip("matplotlib")
     script = compare_script()
     summary, records = summary_for_figures()
-    script._figures(tmp_path / "encoder", summary, records, [], "encoder", True, 0.9, None)
-    script._figures(tmp_path / "decoder", summary, records, [], "decoder", True, 0.9, None)
+    script._figures(tmp_path / "encoder", summary, records, [], ["encoder"], True, 0.9, None)
+    script._figures(tmp_path / "decoder", summary, records, [], ["decoder"], True, 0.9, None)
     assert not any("decoder" in name for name in drawn(tmp_path / "encoder"))
     assert not any(name.split("/")[1] == "encoder" for name in drawn(tmp_path / "decoder"))
     assert {f"best_match/decoder/{name}" for name in CHAIN} <= drawn(tmp_path / "decoder")
@@ -2447,7 +2447,7 @@ def test_without_the_firing_there_are_no_firing_folders(tmp_path):
     pytest.importorskip("matplotlib")
     script = compare_script()
     summary, records = summary_for_figures(firing=False)
-    script._figures(tmp_path, summary, records, [], "encoder", True, 0.9, None)
+    script._figures(tmp_path, summary, records, [], ["encoder"], True, 0.9, None)
     names = drawn(tmp_path)
     assert names and not any("firing" in name or "linear_cka" in name for name in names)
 
@@ -2456,7 +2456,7 @@ def test_without_a_pairing_there_is_no_one_to_one_folder(tmp_path):
     pytest.importorskip("matplotlib")
     script = compare_script()
     summary, records = summary_for_figures()
-    script._figures(tmp_path, summary, records, [], "encoder", False, 0.9, None)
+    script._figures(tmp_path, summary, records, [], ["encoder"], False, 0.9, None)
     assert not any(name.startswith("one_to_one/") for name in drawn(tmp_path))
     assert {f"best_match/encoder/{name}" for name in CHAIN} <= drawn(tmp_path)
 
@@ -2469,3 +2469,194 @@ def test_a_chain_with_no_floor_draws_only_its_distributions(tmp_path):
     summary, _ = summary_for_figures()
     script._draw_chain(tmp_path, summary["firing_along_weights"], None, 0.9, None)
     assert drawn(tmp_path) == {"distributions.png"}
+
+# ----------------------------------------------------------------------
+# several objectives in one comparison
+# ----------------------------------------------------------------------
+
+def objective_run(root: Path, objective: str, seed: int, writes: str) -> Path:
+    """A runnable run of one objective, reading A and writing into ``writes``."""
+    import json
+    directory = root / f"{objective}-main-x2-topk-s{seed}-{seed:06x}"
+    runnable(directory, seed=seed + 10 * int(objective[-1]))
+    layers = ["A@add_12"] if writes == "A@add_12" else ["A@add_12", writes]
+    (directory / "artifacts" / "scales.json").write_text(
+        json.dumps({layer: 1.0 for layer in layers}))
+    params(directory, **{"coder.sparsity.k": 2, "objective": objective,
+                         "activations.layers": layers, "train.seed": seed})
+    return directory
+
+
+class StreamSource:
+    """Stands in for the backbone: one pass over a fixed stream."""
+
+    def single_pass(self):
+        return activation_stream(width=8, batches=6, size=32)
+
+
+def three_objectives(root: Path) -> None:
+    for seed in (0, 1):
+        objective_run(root, "case1", seed, "A@add_12")
+        objective_run(root, "case2", seed, "B@add_12")
+        objective_run(root, "case3", seed, "B@add_12")
+
+
+def run_compare(monkeypatch, root: Path, pattern: str, out: Path, *extra: str):
+    script = compare_script()
+    monkeypatch.setattr(script, "_activations", lambda *args, **kwargs: StreamSource())
+    script.main(["--runs", str(root / pattern), "--out", str(out), "--firing",
+                 "--config", str(root / "unused.yaml"),
+                 "--cache-dir", str(root.parent / "cache"), *extra])
+
+
+def loaded(path: Path) -> dict:
+    import json
+    return json.loads(path.read_text())
+
+
+def test_the_layer_a_coder_writes_into_is_the_last_it_recorded(tmp_path):
+    from stitch.compare import decoders_comparable, target_layer
+    one = objective_run(tmp_path, "case1", 0, "A@add_12")
+    two = objective_run(tmp_path, "case2", 0, "B@add_12")
+    three = objective_run(tmp_path, "case3", 0, "B@add_12")
+    assert target_layer(one) == "A@add_12" and target_layer(two) == "B@add_12"
+    assert not decoders_comparable(one, two)
+    assert decoders_comparable(two, three)
+
+
+def test_the_decoder_can_be_left_out_of_a_comparison(tmp_path):
+    a = write_run(tmp_path / "a", unit(16, 32, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 32, seed=1))
+    full = compare_runs(a, b, soft=True)
+    encoder_only = compare_runs(a, b, soft=True, decoder=False)
+    assert "mean" in full and "assigned_mean" in full and "soft_mean" in full
+    assert not {"mean", "assigned_mean", "soft_mean"} & set(encoder_only)
+    assert {key: value for key, value in full.items() if key.startswith("encoder_")} \
+        == {key: value for key, value in encoder_only.items() if key.startswith("encoder_")}
+
+
+def test_taking_the_decoder_out_keeps_everything_else(tmp_path):
+    from stitch.compare import without_decoder
+    a = write_run(tmp_path / "a", unit(16, 32, seed=0))
+    b = write_run(tmp_path / "b", unit(16, 32, seed=1))
+    full = compare_runs(a, b, soft=True)
+    assert without_decoder(full) == compare_runs(a, b, soft=True, decoder=False)
+
+
+def test_short_labels_drop_what_every_configuration_shares():
+    from stitch.compare import short_labels
+    assert short_labels(["case1-main-x16-topk", "case3-main-x16-topk"]) == \
+        {"case1-main-x16-topk": "case1", "case3-main-x16-topk": "case3"}
+    assert short_labels(["case3-main-x16-topk", "case3-tuned-x16-topk"]) == \
+        {"case3-main-x16-topk": "main", "case3-tuned-x16-topk": "tuned"}
+    assert short_labels(["case1-main-x16-topk"]) == \
+        {"case1-main-x16-topk": "case1-main-x16-topk"}
+
+
+def test_the_stream_reads_back_as_it_was_written(tmp_path):
+    from stitch.compare import read_stream, write_stream
+    written = list(activation_stream(width=8, batches=5, size=16))
+    written.append({"A@add_12": torch.ones(3, 8, dtype=torch.float16)})
+    assert write_stream(iter(written), tmp_path / "stream") == 6
+    for before, after in zip(written, read_stream(tmp_path / "stream"), strict=True):
+        assert after["A@add_12"].dtype == before["A@add_12"].dtype
+        assert torch.equal(after["A@add_12"], before["A@add_12"])
+
+
+def test_every_pair_of_objectives_gets_its_own_comparison(tmp_path, monkeypatch):
+    three_objectives(tmp_path / "runs")
+    run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "out")
+
+    files = {path.name for path in (tmp_path / "out").glob("*.json")}
+    assert files == {"case1_case2.json", "case1_case3.json", "case2_case3.json"}
+
+    for name, comparable in (("case1_case2.json", False), ("case1_case3.json", False),
+                             ("case2_case3.json", True)):
+        comparison = loaded(tmp_path / "out" / name)
+        summary = comparison["summary"]
+        assert summary["decoder_comparable"] is comparable
+        assert ("assigned" in summary) is comparable
+        assert all(("mean" in pair) is comparable for pair in comparison["pairs"])
+        # Two seed pairs and four pairs across, from two seeds of each.
+        assert len(comparison["pairs"]) == 1 + 1 + 4
+        assert summary["encoder"]["across"]["n"] == 4
+        assert summary["firing_cka"]["across"]["n"] == 4
+
+
+def test_a_pair_cut_from_a_larger_comparison_matches_comparing_it_alone(tmp_path,
+                                                                         monkeypatch):
+    three_objectives(tmp_path / "runs")
+    run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "all")
+    run_compare(monkeypatch, tmp_path / "runs", "case[23]-*", tmp_path / "alone.json")
+    assert loaded(tmp_path / "all" / "case2_case3.json") == loaded(tmp_path / "alone.json")
+
+
+def test_pairs_compared_side_by_side_match_pairs_compared_in_turn(tmp_path, monkeypatch):
+    three_objectives(tmp_path / "runs")
+    run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "one")
+    run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "two",
+                "--workers", "2", "--gpu-slots", "1")
+    for path in sorted((tmp_path / "one").glob("*.json")):
+        assert loaded(path) == loaded(tmp_path / "two" / path.name), path.name
+
+
+def test_the_stream_is_deleted_when_the_comparison_ends(tmp_path, monkeypatch):
+    three_objectives(tmp_path / "runs")
+    run_compare(monkeypatch, tmp_path / "runs", "case[23]-*", tmp_path / "out.json")
+    assert not any(path.is_dir() for path in (tmp_path / "cache").iterdir())
+
+
+def four_objectives(root: Path) -> None:
+    three_objectives(root)
+    for seed in (0, 1):
+        objective_run(root, "case4", seed, "B@add_12")
+
+
+def summary_script():
+    """``scripts/compare_summary.py``, loaded as a module."""
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "compare_summary.py"
+    spec = importlib.util.spec_from_file_location("compare_summary_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_each_pair_of_objectives_draws_its_own_figures(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    three_objectives(tmp_path / "runs")
+    run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "out",
+                "--figures", str(tmp_path / "figures"))
+    assert {path.name for path in (tmp_path / "figures").iterdir()} == \
+        {"case1_case2", "case1_case3", "case2_case3"}
+    without = drawn(tmp_path / "figures" / "case1_case2")
+    with_decoder = drawn(tmp_path / "figures" / "case2_case3")
+    assert not any("/decoder/" in name for name in without)
+    assert "one_to_one/encoder/position.png" in without
+    assert "one_to_one/decoder/position.png" in with_decoder
+    assert "one_to_one/encoder/position.png" in with_decoder
+    assert "linear_cka/firing/pairs.png" in with_decoder
+
+
+def test_the_results_hold_every_measure_at_every_depth(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    four_objectives(tmp_path / "runs")
+    for depth in ("add_4", "add_12"):
+        run_compare(monkeypatch, tmp_path / "runs", "*", tmp_path / "pairs" / depth)
+    assert len(list((tmp_path / "pairs" / "add_4").glob("*.json"))) == 6
+
+    summary_script().main(["--comparisons", str(tmp_path / "pairs"),
+                           "--out", str(tmp_path / "results")])
+
+    import json
+    rows = json.loads((tmp_path / "results" / "positions.json").read_text())
+    assert rows and {row["depth"] for row in rows} == {"add_4", "add_12"}
+    decoder_pairs = {row["pair"] for row in rows
+                     if row["measure"] in ("decoder", "assigned", "soft")}
+    assert decoder_pairs <= {"case2_case3", "case2_case4", "case3_case4"}
+
+    script = summary_script()
+    for key in {row["measure"] for row in rows}:
+        assert (tmp_path / "results" / script.file_name(key)).is_file()
+        assert (tmp_path / "results" / "matrices" / script.file_name(key)).is_file()
+    assert (tmp_path / "results" / "positions.txt").read_text().strip()

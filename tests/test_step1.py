@@ -56,6 +56,41 @@ def test_case2_valid_when_both_present():
     cfg.validate()
 
 
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_require_model_b(objective):
+    cfg = Config(objective=objective)
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    with pytest.raises(ValueError, match="models.b"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_require_both_cuts(objective):
+    cfg = Config(objective=objective)
+    cfg.models.b = ModelConfig(label="B")
+    with pytest.raises(ValueError, match="input layer"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_valid_when_both_present(objective):
+    cfg = Config(objective=objective)
+    cfg.models.b = ModelConfig(label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.validate()
+
+
+@pytest.mark.parametrize("objective", ["case3", "case4"])
+def test_cases_3_and_4_cannot_use_generated_activations(objective):
+    cfg = Config(objective=objective)
+    cfg.models.b = ModelConfig(label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.activations.mode = "gaussian"
+    cfg.layer_pairs.ranking_file = "sweeps/ranking.json"
+    with pytest.raises(ValueError, match="on_the_fly' or 'cached"):
+        cfg.validate()
+
+
 def test_cached_mode_requires_cache_dir():
     cfg = Config()
     cfg.activations.mode = "cached"

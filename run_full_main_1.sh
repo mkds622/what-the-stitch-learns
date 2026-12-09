@@ -5,18 +5,18 @@
 # depth. Every stage is skipped if its output already exists, so the script can
 # be stopped and started again without losing or repeating work.
 #
-#   ./run_full.sh case1              # train case 1 only
-#   ./run_full.sh case2              # train case 2 only
-#   ./run_full.sh report             # tables and per-arm figures
-#   ./run_full.sh compare            # the dictionary comparisons
-#   ./run_full.sh all                # everything, in order
-#   ./run_full.sh all --dry-run      # print the commands and stop
+#   ./run_full_main_1.sh case1              # train case 1 only
+#   ./run_full_main_1.sh case2              # train case 2 only
+#   ./run_full_main_1.sh report             # tables and per-arm figures
+#   ./run_full_main_1.sh compare            # the dictionary comparisons
+#   ./run_full_main_1.sh all                # everything, in order
+#   ./run_full_main_1.sh all --dry-run      # print the commands and stop
 #
 # Case 1 and case 2 are separate stages so they can be run at the same time on
 # two cards, which halves the wall clock:
 #
-#   GPU=2 ./run_full.sh case1 &
-#   GPU=3 ./run_full.sh case2 &
+#   GPU=2 ./run_full_main_1.sh case1 &
+#   GPU=3 ./run_full_main_1.sh case2 &
 #
 # The comparison stage needs both arms finished at a depth before it can read
 # that depth.

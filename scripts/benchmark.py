@@ -9,9 +9,9 @@ Measures, on the current GPU:
   4. Extrapolated storage and GPU-hour requirements for the full experiment grid
 
 Usage:
-    python benchmark.py
-    python benchmark.py --model vit_base_patch16_224 --out results/
-    python benchmark.py --quick
+    python scripts/benchmark.py
+    python scripts/benchmark.py --model vit_base_patch16_224 --out results/
+    python scripts/benchmark.py --quick
 """
 
 import argparse

@@ -311,3 +311,177 @@ def test_unknown_mode_raises(cfg):
     cfg.activations.mode = "streamed"
     with pytest.raises(ValueError, match="activations.mode"):
         build_source(cfg, {}, None)
+
+
+# ----------------------------------------------------------------------
+# cases 3 and 4: images, whole, and their cache
+# ----------------------------------------------------------------------
+
+from stitch.activations import (                                      # noqa: E402
+    CachedImages, CacheScope, build_image_cache, cache_key, cache_settings,
+    execution_cache_scope, images_per_step, process_start,
+)
+from stitch.config import ModelConfig                                 # noqa: E402
+
+CLASSES = 10
+TRANSFORM = {"input_size": (3, 32, 32), "interpolation": "bicubic",
+             "crop_pct": 0.9, "crop_mode": "center"}
+
+
+def image_cfg() -> Config:
+    cfg = Config(objective="case3")
+    cfg.models.b = ModelConfig(name="deit_base_patch16_224.fb_in1k", label="B")
+    cfg.activations.layers = ["A@add_12", "B@add_12"]
+    cfg.train.device = "cpu"
+    cfg.dataset.num_workers = 0
+    cfg.dataset.pin_memory = False
+    return cfg
+
+
+@pytest.fixture
+def image_split():
+    torch.manual_seed(3)
+    return TensorDataset(torch.rand(IMAGES, 3, 32, 32), torch.arange(IMAGES))
+
+
+@pytest.fixture
+def halves():
+    torch.manual_seed(4)
+    full_b = nn.Sequential(nn.Flatten(), nn.Linear(3 * 32 * 32, CLASSES))
+    return TokenNet().eval(), full_b.eval()
+
+
+def build(folder, split, halves, batch=5):
+    upper, full_b = halves
+    loader = build_loader(image_cfg(), split, batch, shuffle=False)
+    settings = cache_settings(image_cfg(), "add_12", TRANSFORM)
+    return build_image_cache(folder, settings, upper, full_b, loader, "cpu")
+
+
+def test_whole_images_per_step_match_the_token_batch():
+    """4,096 tokens at 197 per image."""
+    assert images_per_step(4096, 197) == 21
+
+
+def test_the_cache_key_follows_what_the_contents_depend_on():
+    base = cache_key(cache_settings(image_cfg(), "add_12", TRANSFORM))
+
+    changed = []
+    cfg = image_cfg()
+    cfg.models.b.name = "another"
+    changed.append(cache_settings(cfg, "add_12", TRANSFORM))
+    changed.append(cache_settings(image_cfg(), "add_20", TRANSFORM))
+    cfg = image_cfg()
+    cfg.dataset.split = "other"
+    changed.append(cache_settings(cfg, "add_12", TRANSFORM))
+    cfg = image_cfg()
+    cfg.activations.cache_dtype = "float32"
+    changed.append(cache_settings(cfg, "add_12", TRANSFORM))
+    changed.append(cache_settings(image_cfg(), "add_12", {**TRANSFORM, "crop_pct": 1.0}))
+    assert all(cache_key(settings) != base for settings in changed)
+
+    cfg = image_cfg()
+    cfg.objective = "case4"
+    cfg.train.seed = 3
+    cfg.coder.expansion = 32
+    assert cache_key(cache_settings(cfg, "add_12", TRANSFORM)) == base
+
+
+def test_the_cache_holds_each_images_activation_logits_and_label_in_order(
+        tmp_path, image_split, halves):
+    path = build(tmp_path, image_split, halves)
+    cached = CachedImages(path)
+    upper, full_b = halves
+
+    assert len(cached) == IMAGES
+    with torch.no_grad():
+        for index in range(IMAGES):
+            image, label = image_split[index]
+            activation, logits, stored = cached[index]
+            assert activation.dtype == torch.float16
+            assert torch.allclose(activation.float(), upper(image[None])[0], atol=1e-3, rtol=1e-3)
+            assert torch.allclose(logits, full_b(image[None])[0], atol=1e-6)
+            assert stored == int(label)
+
+
+def test_an_interrupted_build_leaves_no_cache(tmp_path, image_split, halves):
+    upper, full_b = halves
+
+    class Failing(nn.Module):
+        """B, stopping partway through the split."""
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, images):
+            self.calls += 1
+            if self.calls == 3:
+                raise RuntimeError("stopped")
+            return full_b(images)
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        build(tmp_path, image_split, (upper, Failing()))
+    assert not [p for p in tmp_path.iterdir() if (p / "manifest.json").exists()]
+
+    path = build(tmp_path, image_split, halves)
+    assert len(CachedImages(path)) == IMAGES
+
+
+def test_cached_and_image_training_see_the_same_images_in_the_same_order(
+        tmp_path, image_split, halves):
+    """Both go through the same seeded loader, so the paths differ only in speed."""
+    cached = CachedImages(build(tmp_path, image_split, halves))
+    cfg = image_cfg()
+    from_cache = build_loader(cfg, cached, 5, shuffle=True)
+    from_images = build_loader(cfg, image_split, 5, shuffle=True)
+
+    epochs = []
+    for _ in range(2):
+        order = [int(label) for _, _, labels in from_cache for label in labels]
+        assert order == [int(label) for _, labels in from_images for label in labels]
+        assert len(set(order)) == len(order) == IMAGES // 5 * 5
+        epochs.append(order)
+    assert epochs[0] != epochs[1]
+
+
+def test_an_executions_caches_go_when_it_ends(tmp_path, image_split, halves):
+    with execution_cache_scope() as outer:
+        folder = outer.folder(tmp_path)
+        build(folder, image_split, halves)
+        with execution_cache_scope() as inner:
+            assert inner is outer
+        assert folder.is_dir()
+    assert not folder.exists()
+
+    with pytest.raises(RuntimeError):
+        with execution_cache_scope() as scope:
+            folder = scope.folder(tmp_path)
+            raise RuntimeError("a run failed")
+    assert not folder.exists()
+
+
+def test_folders_of_executions_no_longer_running_are_removed(tmp_path):
+    import json
+    import os
+    import subprocess
+
+    def owned(name, pid, start):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "owner.json").write_text(json.dumps({"pid": pid, "start": start}))
+        return folder
+
+    ended = subprocess.Popen([sys.executable, "-c", "pass"])
+    ended.wait()
+    gone = owned("gone", ended.pid, 1)
+    reused = owned("reused", os.getpid(), (process_start(os.getpid()) or 0) + 1)
+    running = owned("running", os.getpid(), process_start(os.getpid()))
+    unowned = tmp_path / "unowned"
+    unowned.mkdir()
+
+    scope = CacheScope()
+    scope.folder(tmp_path)
+    assert not gone.exists() and not reused.exists()
+    assert running.exists() and unowned.exists()
+    scope.close()
