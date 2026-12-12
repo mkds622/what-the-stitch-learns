@@ -826,6 +826,24 @@ def test_one_failure_is_enough_to_fail(cfg):
     assert result["passed"] is False
 
 
+@pytest.mark.parametrize("ratio, expected", [(0.9, True), (0.8, True), (0.5, False)])
+def test_cases_3_and_4_are_judged_against_the_linear_connector(cfg, ratio, expected):
+    """With no explained variance, reconstructs reads the coder's top-1 over the
+    linear connector's, against the same fit_fraction."""
+    cfg.eval.fit_fraction = 0.8
+    metrics = passing(linear_ratio=ratio)
+    del metrics["eval_explained_variance"]
+    result = check_gates(metrics, cfg, 64)
+    assert result["reconstructs"] is expected
+    assert result["passed"] is expected
+
+
+def test_without_either_reading_there_is_no_reconstructs_gate(cfg):
+    metrics = passing()
+    del metrics["eval_explained_variance"]
+    assert "reconstructs" not in check_gates(metrics, cfg, 64)
+
+
 def test_a_collapsed_coder_is_caught_despite_perfect_sparsity(cfg):
     """Every feature off gives a perfect sparsity score and no information."""
     result = check_gates(passing(eval_l0=0.0, eval_explained_variance=0.0), cfg, 64)

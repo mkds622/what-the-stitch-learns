@@ -556,7 +556,10 @@ def check_gates(metrics: dict[str, float], cfg, width: int) -> dict[str, bool]:
         one where everything does. Both sides are the explained variance
         defined at the top of this module, which is what makes the comparison
         mean anything: the coder's measured here, the linear fit's measured by
-        the sweep and carried in on the configuration.
+        the sweep and carried in on the configuration. Cases 3 and 4 rebuild
+        no activation and have no explained variance; theirs is the coder's
+        held-out top-1 over a linear connector's trained the same way at the
+        same depth, ``linear_ratio``, against the same ``fit_fraction``.
     ``not_collapsed``
         with every feature off, the reconstruction is a constant and the
         sparsity is perfect.
@@ -582,7 +585,8 @@ def check_gates(metrics: dict[str, float], cfg, width: int) -> dict[str, bool]:
         particular token.
 
     Args:
-        metrics: what ``reconstruction_metrics`` produced.
+        metrics: what ``reconstruction_metrics`` produced, or for cases 3 and 4
+            the sparsity metrics with ``linear_ratio``.
         cfg: the run configuration, holding the thresholds.
         width: the width of the activation being reconstructed, ``coder.d_out``.
 
@@ -590,11 +594,11 @@ def check_gates(metrics: dict[str, float], cfg, width: int) -> dict[str, bool]:
         One entry per gate, plus ``passed``, true only when all of them are.
     """
     gates = {"finite": all(math.isfinite(value) for value in metrics.values())}
-    # Cases 3 and 4 have no explained variance; their reconstructs gate reads
-    # accuracy against a trained linear connector and is not measured here.
     if "eval_explained_variance" in metrics:
         gates["reconstructs"] = (metrics["eval_explained_variance"]
                                  >= cfg.eval.fit_fraction * cfg.eval.linear_fit)
+    elif "linear_ratio" in metrics:
+        gates["reconstructs"] = metrics["linear_ratio"] >= cfg.eval.fit_fraction
     gates.update({
         "not_collapsed": metrics["eval_l0"] >= cfg.eval.min_l0,
         "not_dense": metrics["eval_l0"] <= cfg.eval.max_l0_frac * width,

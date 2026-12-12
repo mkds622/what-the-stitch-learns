@@ -8,7 +8,8 @@ it tells you what a run actually consists of:
                                                                -> evaluation
 
 Cases 3 and 4 take a second path, ``run_through_b``, where the coder is placed
-between A's cut and B's and trained through B's remaining layers.
+between A's cut and B's and trained through B's remaining layers, and judged
+against a linear connector trained the same way.
 
 Nothing here makes a decision. Every number comes from the configuration, and
 anything the configuration leaves at a placeholder is printed at startup rather
@@ -25,7 +26,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable
 
 import torch
 
@@ -465,76 +468,134 @@ def match_labels(label_map):
     return loss
 
 
-def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: str) -> dict:
-    """A run of case 3 or case 4, after the run directory and logging are set up.
+@dataclass
+class ThroughB:
+    """What a model between A's cut and B's is trained and measured with.
 
-    The coder reads A at the cut, in case 2's units, and writes into B at the
-    same depth; the loss is taken at B's output and reaches the coder through
-    B's lower half. On the fly, training runs the model merged by ``stitch``;
-    from the cache, which holds A's activation at the cut, it runs the coder
-    and B's lower half. ``activations.mode`` chooses.
+    Built once per run by ``prepare_through_b``. The coder of cases 3 and 4 and
+    the linear connector it is judged against both use it, so the two are
+    trained on the same images, through the same layers of B, against the same
+    loss, and measured on the same held-out images.
+    """
 
-    The scales and centres are measured exactly as case 2 measures them, from
-    the opening tokens of the same seeded stream, so the coder starts where
-    case 2's does and works in the same units.
+    cfg: Any
+    models: dict
+    backbones: dict
+    normalizers: dict
+    train_split: Any
+    eval_loader: Any
+    upper: Any
+    lower: Any
+    reference_upper: Any
+    full_b: Any
+    label_map: Any
+    task_loss: Callable
+    held_out_loss: str
+
+    def training_data(self, scope) -> tuple[Any, int, Callable]:
+        """The training images, the tokens in one, and how a batch of them is read.
+
+        From the cache, which holds A's activation at the cut, B's logits and
+        the label of every training image, written once for the execution; or,
+        on the fly, the images themselves.
+        """
+        from stitch.activations import CachedImages, build_image_cache, cache_settings
+        from stitch.data import SHARED_PREPARATION, data_config
+        from stitch.train import cached_step_inputs, image_step_inputs
+
+        cfg = self.cfg
+        source_label, source_node = parse_layer_key(resolve_layers(cfg)[0])
+
+        if cfg.activations.mode == "cached":
+            preparation = data_config(self.backbones[source_label])
+            settings = cache_settings(cfg, source_node,
+                                      {key: preparation.get(key) for key in SHARED_PREPARATION})
+            path = build_image_cache(scope.folder(cfg.activations.cache_dir), settings,
+                                     self.upper, self.full_b,
+                                     build_loader(cfg, self.train_split,
+                                                  cfg.activations.extraction_batch_size,
+                                                  shuffle=False),
+                                     cfg.train.device)
+            dataset = CachedImages(path)
+            return dataset, dataset.manifest["activation_shape"][0], cached_step_inputs
+
+        with torch.no_grad():
+            per_image = self.upper(self.train_split[0][0][None].to(cfg.train.device)).shape[1]
+        return (self.train_split, per_image,
+                image_step_inputs(self.full_b if cfg.objective == "case3" else None))
+
+    def forward_for(self, connector):
+        """What the training step runs: the inputs to B's logits through ``connector``.
+
+        From the cache, the connector and B's lower half. On the fly, the model
+        merged by ``stitch``: A's upper half, the connector, B's lower half.
+        """
+        from torch import nn
+
+        from stitch.models import stitch, trainable_parameters
+
+        cfg = self.cfg
+        if cfg.activations.mode == "cached":
+            lower = self.lower
+
+            def forward(activation):
+                return lower(connector(activation))
+            return forward
+
+        source_key, target_key = resolve_layers(cfg)
+        source_label, source_node = parse_layer_key(source_key)
+        target_label, target_node = parse_layer_key(target_key)
+        merged = stitch(trace(self.backbones[source_label]), source_node, connector,
+                        trace(self.backbones[target_label]), target_node)
+        stray = [parameter for parameter in trainable_parameters(merged)
+                 if not parameter.startswith("connector.")]
+        if stray:
+            raise RuntimeError(f"backbone parameters left trainable: {stray[:5]}")
+        return nn.Sequential(self.normalizers[source_label], merged).to(cfg.train.device).eval()
+
+    def substitution(self, coder, scales: dict[str, float]) -> dict:
+        """Held-out top-1, agreement and task loss with ``coder`` at the cut."""
+        source_key, target_key = resolve_layers(self.cfg)
+        return substitution_accuracy(
+            coder, self.upper, self.lower, self.eval_loader,
+            scale_in=scales[source_key], scale_out=scales[target_key],
+            max_images=self.cfg.eval.images, device=self.cfg.train.device,
+            label_map=self.label_map, reference_upper=self.reference_upper,
+            task_loss=self.held_out_loss)
+
+
+def prepare_through_b(cfg) -> ThroughB:
+    """Load the models and build everything cases 3 and 4 train and measure with.
+
+    Both backbones, the training split, the evaluation loader, A's upper half,
+    B's lower half, B whole, all frozen and on the device, the label map, and
+    the loss: case 3's against B's distribution, case 4's against the labels.
     """
     from torch import nn
 
-    from stitch.activations import (
-        CachedImages, OnTheFlyActivations, build_image_cache, cache_settings,
-        execution_cache_scope, images_per_step,
-    )
-    from stitch.data import SHARED_PREPARATION, data_config
-    from stitch.evaluate import check_gates, sparsity_metrics
-    from stitch.models import stitch, trace, trainable_parameters
-    from stitch.train import (
-        CoderConnector, cached_step_inputs, image_step_inputs, train_images,
-    )
-
-    for note in cfg.pending_decisions():
-        log.warning("pending: %s", note)
-
-    logger.log_params(cfg.flat())
-    logger.log_dict({"hash": config_hash, "pending": cfg.pending_decisions()}, "config.json")
-
-    device = cfg.train.device
     models, backbones = load_models(cfg)
     source_key, target_key = resolve_layers(cfg)
-    source_label, source_node = parse_layer_key(source_key)
-    target_label, target_node = parse_layer_key(target_key)
+    target_label, _ = parse_layer_key(target_key)
+    device = cfg.train.device
 
     transform = shared_transform(backbones)
     normalizers = {label: normalizer_for(backbone) for label, backbone in backbones.items()}
-    batch_size = cfg.activations.extraction_batch_size
     train_split = build_dataset(cfg, cfg.dataset.split, transform)
     eval_loader = build_loader(cfg, build_dataset(cfg, cfg.dataset.eval_split, transform),
-                               batch_size, shuffle=False)
-
-    tokens = OnTheFlyActivations(cfg, models,
-                                 build_loader(cfg, train_split, batch_size, shuffle=True),
-                                 normalizers)
-    held_out_tokens = OnTheFlyActivations(cfg, models, eval_loader, normalizers)
-    held_out_tokens.set_scales(tokens.scales())
-
-    widths, centres, scales = tokens.widths(), tokens.centres(), tokens.scales()
-    coder, tracker = build_coder(cfg, widths[source_key], widths[target_key],
-                                 b_pre_init=centres[source_key],
-                                 b_d_init=centres[target_key])
-    logger.log_dict(scales, "scales.json")
-    logger.log_dict({key: value.tolist() for key, value in centres.items()},
-                    "centres.json")
+                               cfg.activations.extraction_batch_size, shuffle=False)
 
     upper, lower, reference_upper = build_halves(cfg, models, backbones)
     full_b = nn.Sequential(normalizers[target_label], backbones[target_label])
     frozen = [*models.values(), *backbones.values(), upper, lower, reference_upper, full_b]
     for module in frozen:
-        module.requires_grad_(False)
-    if any(parameter.requires_grad for module in frozen for parameter in module.parameters()):
+        if module is not None:
+            module.requires_grad_(False)
+    if any(parameter.requires_grad for module in frozen if module is not None
+           for parameter in module.parameters()):
         raise RuntimeError("a backbone parameter is still trainable")
     upper.to(device).eval()
     lower.to(device).eval()
     full_b.to(device).eval()
-    connector = CoderConnector(coder, scales[source_key], scales[target_key])
 
     label_map = label_map_for(cfg, eval_loader.dataset)
 
@@ -554,53 +615,86 @@ def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: st
         task_loss = match_labels(None if train_map is None else train_map.to(device))
         held_out_loss = "labels"
 
-    def measure(current) -> dict:
-        metrics = sparsity_metrics(current, held_out(held_out_tokens, cfg), source_key,
-                                   cfg.eval.batches, device)
-        gates = check_gates(metrics, cfg, current.d_out)
-        metrics.update({f"gate_{gate}": float(value) for gate, value in gates.items()})
-        metrics.update(substitution_accuracy(
-            current, upper, lower, eval_loader,
-            scale_in=scales[source_key], scale_out=scales[target_key],
-            max_images=cfg.eval.images, device=device, label_map=label_map,
-            reference_upper=reference_upper, task_loss=held_out_loss))
-        return metrics
+    return ThroughB(cfg=cfg, models=models, backbones=backbones, normalizers=normalizers,
+                    train_split=train_split, eval_loader=eval_loader, upper=upper,
+                    lower=lower, reference_upper=reference_upper, full_b=full_b,
+                    label_map=label_map, task_loss=task_loss, held_out_loss=held_out_loss)
+
+
+def run_through_b(cfg, resume, logger, run_dir: Path, name: str, config_hash: str) -> dict:
+    """A run of case 3 or case 4, after the run directory and logging are set up.
+
+    The coder reads A at the cut, in case 2's units, and writes into B at the
+    same depth; the loss is taken at B's output and reaches the coder through
+    B's lower half. On the fly, training runs the model merged by ``stitch``;
+    from the cache, which holds A's activation at the cut, it runs the coder
+    and B's lower half. ``activations.mode`` chooses.
+
+    The scales and centres are measured exactly as case 2 measures them, from
+    the opening tokens of the same seeded stream, so the coder starts where
+    case 2's does and works in the same units.
+
+    The coder is judged against a linear connector trained the same way at the
+    same depth: its held-out top-1 over the connector's is ``linear_ratio``,
+    which the ``reconstructs`` gate reads. The connector is loaded from
+    ``baselines/runs/``, or trained there first by the first run that needs it.
+    """
+    from baselines.linear import connector_for, linear_metrics
+    from stitch.activations import OnTheFlyActivations, execution_cache_scope, images_per_step
+    from stitch.evaluate import check_gates, sparsity_metrics
+    from stitch.train import CoderConnector, train_images
+
+    for note in cfg.pending_decisions():
+        log.warning("pending: %s", note)
+
+    logger.log_params(cfg.flat())
+    logger.log_dict({"hash": config_hash, "pending": cfg.pending_decisions()}, "config.json")
+
+    device = cfg.train.device
+    parts = prepare_through_b(cfg)
+    source_key, target_key = resolve_layers(cfg)
+    batch_size = cfg.activations.extraction_batch_size
+
+    tokens = OnTheFlyActivations(cfg, parts.models,
+                                 build_loader(cfg, parts.train_split, batch_size, shuffle=True),
+                                 parts.normalizers)
+    held_out_tokens = OnTheFlyActivations(cfg, parts.models, parts.eval_loader,
+                                          parts.normalizers)
+    held_out_tokens.set_scales(tokens.scales())
+
+    widths, centres, scales = tokens.widths(), tokens.centres(), tokens.scales()
+    coder, tracker = build_coder(cfg, widths[source_key], widths[target_key],
+                                 b_pre_init=centres[source_key],
+                                 b_d_init=centres[target_key])
+    logger.log_dict(scales, "scales.json")
+    logger.log_dict({key: value.tolist() for key, value in centres.items()},
+                    "centres.json")
+
+    connector = CoderConnector(coder, scales[source_key], scales[target_key])
 
     with execution_cache_scope() as scope:
-        if cfg.activations.mode == "cached":
-            preparation = data_config(backbones[source_label])
-            settings = cache_settings(cfg, source_node,
-                                      {key: preparation.get(key) for key in SHARED_PREPARATION})
-            path = build_image_cache(scope.folder(cfg.activations.cache_dir), settings,
-                                     upper, full_b,
-                                     build_loader(cfg, train_split, batch_size, shuffle=False),
-                                     device)
-            dataset = CachedImages(path)
-            tokens_per_image = dataset.manifest["activation_shape"][0]
-            step_inputs = cached_step_inputs
+        dataset, per_image, step_inputs = parts.training_data(scope)
 
-            def forward(activation):
-                return lower(connector(activation))
-        else:
-            dataset = train_split
-            with torch.no_grad():
-                tokens_per_image = upper(train_split[0][0][None].to(device)).shape[1]
-            step_inputs = image_step_inputs(full_b if cfg.objective == "case3" else None)
+        linear = connector_for(parts, dataset, per_image, step_inputs)
 
-            merged = stitch(trace(backbones[source_label]), source_node, connector,
-                            trace(backbones[target_label]), target_node)
-            stray = [parameter for parameter in trainable_parameters(merged)
-                     if not parameter.startswith("connector.")]
-            if stray:
-                raise RuntimeError(f"backbone parameters left trainable: {stray[:5]}")
-            forward = nn.Sequential(normalizers[source_label], merged).to(device).eval()
+        def measure(current) -> dict:
+            metrics = sparsity_metrics(current, held_out(held_out_tokens, cfg), source_key,
+                                       cfg.eval.batches, device)
+            substitution = parts.substitution(current, scales)
+            reading = linear_metrics(substitution["substituted_top1"], linear)
+            gates = check_gates({**metrics, "linear_ratio": reading["linear_ratio"]},
+                                cfg, current.d_out)
+            metrics.update({f"gate_{gate}": float(value) for gate, value in gates.items()})
+            metrics.update(substitution)
+            metrics.update(reading)
+            return metrics
 
-        loader = build_loader(cfg, dataset,
-                              images_per_step(cfg.train.token_batch, tokens_per_image),
+        forward = parts.forward_for(connector)
+        loader = build_loader(cfg, dataset, images_per_step(cfg.train.token_batch, per_image),
                               shuffle=True)
 
-        final = train_images(cfg, loader, step_inputs, forward, connector, task_loss,
-                             tracker, tokens_per_image=tokens_per_image, scales=scales,
+        final = train_images(cfg, loader, step_inputs, forward, connector, parts.task_loss,
+                             tracker, tokens_per_image=per_image, scales=scales,
                              logger=logger, run_dir=run_dir,
                              evaluate=lambda current, step: measure(current),
                              resume=resume)
